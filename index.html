@@ -2,7 +2,17 @@
 <html lang="ru">
 <head>
 <meta charset="UTF-8"/>
-<meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover"/>
+<!-- Телефон/планшет: «На экран Домой» открывает панель как отдельное приложение -->
+<meta name="apple-mobile-web-app-capable" content="yes"/>
+<meta name="mobile-web-app-capable" content="yes"/>
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent"/>
+<meta name="apple-mobile-web-app-title" content="Тьютор"/>
+<meta name="theme-color" content="#1A1D23"/>
+<meta name="format-detection" content="telephone=no"/>
+<link rel="manifest" href="manifest.json"/>
+<link rel="apple-touch-icon" href="icon-180.png"/>
+<link rel="icon" type="image/png" href="icon-192.png"/>
 <title>Корейский Тьютор</title>
 <!-- React + Babel -->
 <script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
@@ -103,7 +113,7 @@ select.ss{min-width:200px}
 .month-label{font-size:15px;font-weight:700;min-width:160px;text-align:center}
 .cal-hint{font-size:12px;color:var(--blue);margin-bottom:12px;padding:7px 11px;background:var(--blue-lt);border-radius:7px;font-weight:500}
 .calendar-wrap{background:var(--surface);border:1.5px solid var(--border);border-radius:var(--radius);padding:16px;box-shadow:var(--shadow);margin-bottom:18px}
-.cal-grid{display:grid;grid-template-columns:repeat(7,1fr);gap:4px}
+.cal-grid{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:4px}
 .cal-head{text-align:center;font-size:10.5px;font-weight:800;color:var(--ink3);text-transform:uppercase;letter-spacing:.5px;padding:5px 0 8px}
 .cal-day{min-height:68px;border-radius:7px;border:1.5px solid transparent;padding:5px;cursor:pointer;transition:background .12s,border-color .12s;display:flex;flex-direction:column;align-items:flex-start}
 .cal-day:hover{background:var(--bg);border-color:var(--border)}
@@ -177,6 +187,86 @@ select.ss{min-width:200px}
 .sync-bar{position:fixed;bottom:16px;right:16px;background:var(--ink);color:#fff;padding:8px 14px;border-radius:8px;font-size:12px;font-weight:600;z-index:2000;display:flex;align-items:center;gap:8px}
 .sync-bar.ok{background:var(--green)}
 .sync-bar.err{background:var(--red)}
+/* ═══ Планшет и телефон ═══════════════════════════════════════════════════ */
+.nav-short{display:none}
+.mobile-footer{display:none}
+html{-webkit-text-size-adjust:100%;text-size-adjust:100%}
+button,select,a,label,input[type=checkbox],input[type=radio]{-webkit-tap-highlight-color:rgba(59,91,219,.15);touch-action:manipulation}
+.app-shell{height:100dvh}
+.main-content{-webkit-overflow-scrolling:touch;overscroll-behavior:contain}
+.main-content>*{min-width:0}
+img,canvas,svg{max-width:100%}
+
+/* Сенсорный экран (iPad, телефон): крупнее кнопки и поля, без «залипшего» hover */
+@media (pointer:coarse){
+  .btn{min-height:40px;padding:9px 16px}
+  .btn-icon{width:38px;height:38px;font-size:17px}
+  .field input,.field textarea,.field select,select.ss,.search-input,select,input,textarea{font-size:16px} /* iOS не зумит поле при вводе */
+  .radio-label,.checkbox-label{min-height:36px}
+  input[type=checkbox],input[type=radio]{width:20px;height:20px}
+  .nav-item{padding:12px 12px}
+  .btn-ghost:hover,.btn-icon:hover,.cal-day:hover,.report-table tr:hover td{background:inherit}
+  .btn-primary:hover{background:var(--blue)}
+}
+
+/* iPad вертикально (и узкие окна): компактное меню слева — иконка и короткая подпись */
+@media (max-width:1100px){
+  .sidebar{width:84px}
+  .sidebar-logo{justify-content:center;padding:18px 6px 14px}
+  .sidebar-logo>div{display:none}
+  .nav-list{padding:8px 6px;gap:4px}
+  .nav-item{flex-direction:column;gap:3px;padding:9px 2px;font-size:11px;position:relative;text-align:center}
+  .nav-item>span:first-child{font-size:20px;line-height:1}
+  .nav-label{display:none}.nav-short{display:block;line-height:1.15}
+  .nav-badge{position:absolute;top:4px;right:8px;margin:0;font-size:10px;padding:0 5px}
+  .sidebar-footer{flex-direction:column;gap:6px;padding:10px 4px;text-align:center}
+  .main-content{padding:22px 22px calc(22px + env(safe-area-inset-bottom))}
+  .cards-grid{grid-template-columns:repeat(auto-fill,minmax(280px,1fr))}
+}
+
+/* Телефон: меню внизу экрана, контент на всю ширину */
+@media (max-width:760px){
+  .app-shell{flex-direction:column}
+  .sidebar{order:2;width:100%;flex-direction:row;padding-bottom:env(safe-area-inset-bottom);box-shadow:0 -2px 12px rgba(0,0,0,.15);z-index:50}
+  .sidebar-logo,.sidebar-footer{display:none}
+  .nav-list{flex-direction:row;padding:5px 3px;gap:2px;overflow-x:auto;scrollbar-width:none}
+  .nav-list::-webkit-scrollbar{display:none}
+  .nav-list>li{flex:1 0 54px}
+  .nav-item{padding:7px 0 6px;font-size:10.5px;border-radius:9px}
+  .nav-item>span:first-child{font-size:21px}
+  .nav-badge{right:4px;top:2px}
+  .main-content{order:1;padding:calc(14px + env(safe-area-inset-top)) 12px 20px}
+  .mobile-footer{display:flex;justify-content:center;gap:12px;align-items:center;margin-top:28px;font-size:11px;color:var(--ink3)}
+  .mobile-footer button{background:none;border:none;font-size:13px;color:var(--ink3)}
+  .page-header{margin-bottom:14px;gap:10px}
+  .page-title h1{font-size:19px}
+  .page-controls{width:100%;flex-wrap:wrap;gap:8px}
+  .page-controls .search-input{flex:1 1 140px;width:auto;min-width:0}
+  .cards-grid{grid-template-columns:minmax(0,1fr);gap:12px}
+  .student-card{padding:14px}
+  .card-info{min-width:0}.card-info h3{overflow-wrap:anywhere}
+  .card-meta{overflow-wrap:anywhere}
+  .modal-overlay{padding:0;align-items:flex-end}
+  .modal{max-width:none;max-height:92dvh;border-radius:16px 16px 0 0;padding:20px 16px calc(20px + env(safe-area-inset-bottom))}
+  .form-actions{position:sticky;bottom:-20px;background:var(--surface);padding:10px 0;margin-bottom:-10px}
+  .form-actions .btn{flex:1;justify-content:center}
+  .cal-controls{gap:8px}
+  .cal-controls select,.cal-controls .ss{flex:1 1 100%;min-width:0}
+  .month-nav{flex:1;justify-content:space-between}
+  .month-label{min-width:0}
+  .kpi-grid{grid-template-columns:repeat(2,minmax(0,1fr)) !important}
+  .reports-grid{grid-template-columns:minmax(0,1fr) !important}
+  .report-section{min-width:0;overflow-x:auto}
+  .report-table{min-width:460px}
+  .sync-bar{bottom:calc(84px + env(safe-area-inset-bottom)) !important}
+  .btn{white-space:normal}
+  .ks-cal{padding:10px 6px !important}
+  .ks-cal>div:nth-child(3)>div{gap:3px !important}
+  .ks-cal>div:nth-child(3)>div>div{overflow:hidden !important;min-height:66px !important;padding:4px 3px !important;min-width:0}
+  .ks-cal>div:nth-child(3)>div>div>span{font-size:10px !important;line-height:1.25 !important;overflow-wrap:break-word}
+  .ks-cal>div:nth-child(3)>div>div div{font-size:9.5px !important;padding:1px 2px !important;overflow:hidden;text-overflow:ellipsis;letter-spacing:-.2px}
+  .cal-day{overflow:hidden}
+}
 ::-webkit-scrollbar{width:6px}::-webkit-scrollbar-track{background:transparent}::-webkit-scrollbar-thumb{background:var(--border2);border-radius:3px}
 </style>
 </head>
@@ -1456,18 +1546,18 @@ function SchedulePage(){
       </div>
 
       {/* Календарь */}
-      <div style={{background:'#fff',border:'1.5px solid var(--border)',borderRadius:'var(--radius)',padding:20,boxShadow:'var(--shadow)'}} ref={printRef}>
+      <div className="ks-cal" style={{background:'#fff',border:'1.5px solid var(--border)',borderRadius:'var(--radius)',padding:20,boxShadow:'var(--shadow)'}} ref={printRef}>
         <div style={{display:'flex',alignItems:'center',justifyContent:'center',gap:16,marginBottom:14}}>
           <button className="btn-icon" onClick={prevMonth}>◀</button>
-          <h2 style={{fontSize:18,fontWeight:800,letterSpacing:'-.4px',minWidth:200,textAlign:'center'}}>{t.months[month-1]} {year}</h2>
+          <h2 style={{fontSize:18,fontWeight:800,letterSpacing:'-.4px',minWidth:'min(200px,50vw)',textAlign:'center'}}>{t.months[month-1]} {year}</h2>
           <button className="btn-icon" onClick={nextMonth}>▶</button>
         </div>
-        <div style={{display:'grid',gridTemplateColumns:'repeat(7,1fr)',gap:4,marginBottom:4}}>
+        <div style={{display:'grid',gridTemplateColumns:'repeat(7,minmax(0,1fr))',gap:4,marginBottom:4}}>
           {t.daysShort.map((d,dow)=><div key={d} style={{textAlign:'center',fontSize:11,fontWeight:800,color:dowTypes[dow]==='work'?'#868E96':dowTypes[dow]==='rest'?'var(--purple)':'var(--ink2)',textTransform:'uppercase',letterSpacing:.4,padding:'4px 0'}}>{d}</div>)}
         </div>
         <div style={{display:'flex',flexDirection:'column',gap:4}}>
           {weeks.map((week,wi)=>(
-            <div key={wi} style={{display:'grid',gridTemplateColumns:'repeat(7,1fr)',gap:4}}>
+            <div key={wi} style={{display:'grid',gridTemplateColumns:'repeat(7,minmax(0,1fr))',gap:4}}>
               {week.map((dayObj,di)=>{
                 if(!dayObj)return<div key={di}/>;
                 const ds=dStrS(year,month,dayObj.day);
@@ -1902,13 +1992,13 @@ function HomeworkPage() {
 }
 
 const TABS = [
-  {id:'students',  label:'Ученики',    icon:'👥'},
-  {id:'calendar',  label:'Календарь',  icon:'📅'},
-  {id:'debts',     label:'Долги',      icon:'⚠️'},
-  {id:'reports',   label:'Отчёты',     icon:'📊'},
-  {id:'schedule',  label:'Расписание', icon:'🗓'},
-  {id:'groups',    label:'Группы и Zoom', icon:'💻'},
-  {id:'homework',  label:'Домашние задания', icon:'📝'},
+  {id:'students',  label:'Ученики',    icon:'👥', short:'Ученики'},
+  {id:'calendar',  label:'Календарь',  icon:'📅', short:'Оплаты'},
+  {id:'debts',     label:'Долги',      icon:'⚠️', short:'Долги'},
+  {id:'reports',   label:'Отчёты',     icon:'📊', short:'Отчёты'},
+  {id:'schedule',  label:'Расписание', icon:'🗓', short:'Расписание'},
+  {id:'groups',    label:'Группы и Zoom', icon:'💻', short:'Zoom'},
+  {id:'homework',  label:'Домашние задания', icon:'📝', short:'ДЗ'},
 ];
 
 function Shell() {
@@ -1924,16 +2014,16 @@ function Shell() {
           <div><div className="logo-title">Корейский Тьютор</div><div className="logo-sub">учёт оплат</div></div>
         </div>
         <ul className="nav-list">
-          {TABS.map(({id,label,icon})=>(
-            <li key={id}><button className={`nav-item ${tab===id?'active':''}`} onClick={()=>setTab(id)}>
-              <span>{icon}</span><span>{label}</span>
+          {TABS.map(({id,label,icon,short})=>(
+            <li key={id}><button className={`nav-item ${tab===id?'active':''}`} title={label} onClick={()=>{setTab(id); const m=document.querySelector('.main-content'); if(m) m.scrollTop=0;}}>
+              <span>{icon}</span><span className="nav-label">{label}</span><span className="nav-short">{short}</span>
               {id==='debts'&&debtorCount>0&&<span className="nav-badge">{debtorCount}</span>}
               {id==='homework'&&hwToCheck>0&&<span className="nav-badge">{hwToCheck}</span>}
             </button></li>
           ))}
         </ul>
         <div className="sidebar-footer">
-          <span>v3.2 · Supabase</span>
+          <span>v3.3</span>
           <button onClick={()=>{if(confirm('Отключить Supabase и сбросить конфигурацию?')){clearConfig();}}} title="Сменить базу данных">⚙️</button>
         </div>
       </nav>
@@ -1945,6 +2035,8 @@ function Shell() {
         {tab==='schedule' &&<SchedulePage/>}
         {tab==='groups'   &&<GroupsPage/>}
         {tab==='homework' &&<HomeworkPage/>}
+        <div className="mobile-footer"><span>v3.3 · Supabase</span>
+          <button onClick={()=>{if(confirm('Отключить Supabase и сбросить конфигурацию?')){clearConfig();}}}>⚙️ База данных</button></div>
       </main>
     </div>
   );
