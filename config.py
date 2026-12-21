@@ -4,22 +4,33 @@ from dotenv import load_dotenv
 load_dotenv()
 
 # ── Telegram ──────────────────────────────────────────────────────────────────
-BOT_TOKEN    = os.getenv("BOT_TOKEN")
-TUTOR_ID     = int(os.getenv("TUTOR_CHAT_ID", "0"))
+BOT_TOKEN    = (os.getenv("BOT_TOKEN") or "").strip()
+try:
+    TUTOR_ID = int((os.getenv("TUTOR_CHAT_ID") or "0").strip())
+except ValueError:
+    TUTOR_ID = 0
 
 # ── Supabase ──────────────────────────────────────────────────────────────────
-SUPABASE_URL = os.getenv("SUPABASE_URL")
-SUPABASE_KEY = os.getenv("SUPABASE_KEY")
+# Для бота используйте service_role ключ (Settings → API), а не anon.
+SUPABASE_URL = (os.getenv("SUPABASE_URL") or "").strip()
+SUPABASE_KEY = (os.getenv("SUPABASE_KEY") or "").strip()
+
+# ── Реквизиты ─────────────────────────────────────────────────────────────────
+PAYMENT_DETAILS = "Shinhan Bank 110-458-318987"
 
 # ── Настройки занятий ─────────────────────────────────────────────────────────
 TRIAL_LESSON_PRICE_KRW          = 30_000
 SINGLE_LESSON_PRICE_KRW         = 37_500
 TWO_LESSONS_WEEKLY_MONTHLY_KRW  = 300_000
 THREE_LESSONS_WEEKLY_MONTHLY_KRW= 450_000
-LESSON_DURATION_MINUTES         = 180
-LESSON_BUFFER_MINUTES           = 0   # перерыв между занятиями
+# Длительность занятия и слоты задаются на странице «Расписание» веб-панели
+# (по умолчанию 3 слота по 3 часа: 11:00, 15:00, 19:00).
 MIN_BOOKING_DAYS_AHEAD          = 2   # минимум за сколько дней можно записаться
-MAX_BOOKING_DAYS_AHEAD          = 31  # максимум дней вперёд
+# За сколько минут до начала бот отправляет ученикам ссылку на Zoom (можно задать в Railway: ZOOM_LEAD_MINUTES)
+try:
+    ZOOM_LEAD_MINUTES = int((os.getenv("ZOOM_LEAD_MINUTES") or "30").strip())
+except ValueError:
+    ZOOM_LEAD_MINUTES = 30
 
 # ── Тексты ────────────────────────────────────────────────────────────────────
 WELCOME_TEXT = {
@@ -87,7 +98,8 @@ PAYMENT_TERMS_TEXT = {
         "после подтверждения оплаты преподавателем.\n\n"
         "До подтверждения оплаты заявка не считается окончательной записью, "
         "а выбранное время может оставаться доступным для согласования.\n\n"
-        "Бесплатные пробные занятия не проводятся.\n\n""🏦 Реквизиты для оплаты:\n""Shinhan Bank\n""110-458-318987"
+        "Бесплатные пробные занятия не проводятся.\n\n"
+        f"🏦 Реквизиты для оплаты:\n{PAYMENT_DETAILS}"
     ),
     "en": (
         "📌 <b>Payment Terms</b>\n\n"
@@ -96,7 +108,8 @@ PAYMENT_TERMS_TEXT = {
         "verifies your payment.\n\n"
         "Until payment is confirmed, your booking is not final and "
         "the time slot may remain available.\n\n"
-        "Free trial lessons are not offered.\n\n""🏦 Payment details:\n""Shinhan Bank\n""110-458-318987"
+        "Free trial lessons are not offered.\n\n"
+        f"🏦 Payment details:\n{PAYMENT_DETAILS}"
     ),
 }
 
@@ -155,7 +168,7 @@ TEXTS = {
         "approved":       "🎉 Ваша заявка одобрена!\n\nДобро пожаловать на занятия по корейскому!\nПреподаватель свяжется с вами для уточнения деталей.",
         "rejected":       "😔 К сожалению, в данный момент нет свободных мест.\n\nМы сохраним вашу заявку и свяжемся, как только появится место.",
         "reminder_lesson": "📚 Напоминание!\n\n{title} по корейскому.\n📅 {date}\n⏰ {time}\n\nДо встречи! 화이팅! 💪",
-        "reminder_payment":"💳 Напоминание об оплате\n\nУ вас есть задолженность: {amount} ₩\n\nПожалуйста, оплатите при возможности. Спасибо!",
+        "reminder_payment":"💳 Напоминание об оплате\n\nУ вас есть задолженность: {amount}\n\nПожалуйста, оплатите при возможности. Спасибо!",
         "freq_2x":        "2 раза в неделю",
         "freq_3x":        "3 раза в неделю",
         "lesson_confirmed":"🎉 Занятие подтверждено!\n\n📅 {date}\n⏰ {time}\n\nДо встречи! 화이팅! 💪",
@@ -171,7 +184,7 @@ TEXTS = {
         "approved":       "🎉 Your application has been approved!\n\nWelcome to Korean lessons!\nThe teacher will contact you to confirm the details.",
         "rejected":       "😔 Unfortunately, there are no available spots right now.\n\nWe'll keep your application and contact you when a spot opens up.",
         "reminder_lesson": "📚 Reminder!\n\n{title}.\n📅 {date}\n⏰ {time}\n\nSee you! 화이팅! 💪",
-        "reminder_payment":"💳 Payment reminder\n\nOutstanding balance: {amount} ₩\n\nPlease pay when you can. Thank you!",
+        "reminder_payment":"💳 Payment reminder\n\nOutstanding balance: {amount}\n\nPlease pay when you can. Thank you!",
         "freq_2x":        "2 times a week",
         "freq_3x":        "3 times a week",
         "lesson_confirmed":"🎉 Lesson confirmed!\n\n📅 {date}\n⏰ {time}\n\nSee you! 화이팅! 💪",

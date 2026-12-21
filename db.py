@@ -1,372 +1,445 @@
-from config import SUPABASE_URL, SUPABASE_KEY
+"""
+Доступ к Supabase через REST (PostgREST) на чистом httpx.
+"""
+from __future__ import annotations
 
-MONTHLY_RATES  = {'2x': 300_000, '3x': 450_000}
-SESSION_RATES  = {'2x': 37_500,  '3x': 37_500}
-
-MONTHLY_RATES  = {'2x': 300_000, '3x': 450_000}
-SESSION_RATES  = {'2x': 37_500,  '3x': 37_500}
-from datetime import date, timedelta
+import logging
 import uuid
+from datetime import date, datetime, timedelta
+import zoneinfo
+
 import httpx
 
-# ── Минимальный Supabase клиент без gotrue ────────────────────────────────────
-# Используем чистый httpx вместо supabase-py чтобы избежать конфликтов версий
+from config import SUPABASE_URL, SUPABASE_KEY
+import logic
+from logic import is_active
+
+log = logging.getLogger(__name__)
+SEOUL = zoneinfo.ZoneInfo("Asia/Seoul")
+
+
+def today_seoul() -> date:
+    return datetime.now(SEOUL).date()
+
+
+class RpcMissing(Exception):
+    """RPC-функция не создана в базе (не запущен schema.sql)."""
+
 
 class SupabaseClient:
     def __init__(self, url: str, key: str):
-        self.url = url.rstrip('/')
+        self.url = (url or "").rstrip("/")
         self.headers = {
-            'apikey': key,
-            'Authorization': f'Bearer {key}',
-            'Content-Type': 'application/json',
-            'Prefer': 'return=representation',
+            "apikey": key or "",
+            "Authorization": f"Bearer {key or ''}",
+            "Content-Type": "application/json",
+            "Prefer": "return=representation",
         }
+        self._client = httpx.Client(timeout=20)
 
-    def _get(self, table: str, params: dict = None) -> list:
-        with httpx.Client() as client:
-            r = client.get(
-                f"{self.url}/rest/v1/{table}",
-                headers=self.headers,
-                params=params or {}
-            )
-            r.raise_for_status()
-            return r.json()
-
-    def _post(self, table: str, data: dict, prefer: str = 'return=representation') -> dict:
-        headers = {**self.headers, 'Prefer': prefer}
-        with httpx.Client() as client:
-            r = client.post(
-                f"{self.url}/rest/v1/{table}",
-                headers=headers,
-                json=data
-            )
-            r.raise_for_status()
-            result = r.json()
-            return result[0] if isinstance(result, list) and result else result
-
-    def _patch(self, table: str, data: dict, filters: dict) -> None:
-        params = {k: f'eq.{v}' for k, v in filters.items()}
-        with httpx.Client() as client:
-            r = client.patch(
-                f"{self.url}/rest/v1/{table}",
-                headers=self.headers,
-                params=params,
-                json=data
-            )
+    def _check(self, r: httpx.Response) -> None:
+        if r.is_error:
+            log.error("Supabase %s %s → %s %s", r.request.method, r.request.url.path, r.status_code, r.text[:500])
             r.raise_for_status()
 
-    def _delete(self, table: str, filters: dict) -> None:
-        params = {k: f'eq.{v}' for k, v in filters.items()}
-        with httpx.Client() as client:
-            r = client.delete(
-                f"{self.url}/rest/v1/{table}",
-                headers=self.headers,
-                params=params
-            )
-            r.raise_for_status()
+    def get(self, table: str, params: dict | None = None) -> list:
+        r = self._client.get(f"{self.url}/rest/v1/{table}", headers=self.headers, params=params or {})
+        self._check(r)
+        return r.json()
+
+    def post(self, table: str, data, prefer: str = "return=representation"):
+        r = self._client.post(f"{self.url}/rest/v1/{table}", headers={**self.headers, "Prefer": prefer}, json=data)
+        self._check(r)
+        if r.status_code == 204 or not r.content:
+            return None
+        result = r.json()
+        return result[0] if isinstance(result, list) and len(result) == 1 else result
+
+    def patch(self, table: str, data: dict, params: dict) -> list:
+        r = self._client.patch(f"{self.url}/rest/v1/{table}", headers=self.headers, params=params, json=data)
+        self._check(r)
+        return r.json() if r.content else []
+
+    def delete(self, table: str, params: dict) -> None:
+        r = self._client.delete(f"{self.url}/rest/v1/{table}", headers=self.headers, params=params)
+        self._check(r)
+
+    def rpc(self, fn: str, params: dict) -> dict:
+        r = self._client.post(f"{self.url}/rest/v1/rpc/{fn}", headers=self.headers, json=params)
+        if r.status_code == 404 or (r.is_error and "PGRST202" in r.text):
+            raise RpcMissing(fn)
+        self._check(r)
+        return r.json()
+
 
 sb = SupabaseClient(SUPABASE_URL, SUPABASE_KEY)
 
+
+def eq(v) -> str:
+    return f"eq.{v}"
+
+
 # ── Ученики ───────────────────────────────────────────────────────────────────
 
-def get_student_by_telegram(telegram_id: int):
-    r = sb._get('students', {'telegram_id': f'eq.{telegram_id}', 'select': '*'})
+def get_student_by_telegram(telegram_id: int) -> dict | None:
+    r = sb.get("students", {"telegram_id": eq(telegram_id), "select": "*"})
     return r[0] if r else None
 
-def get_all_students():
-    return sb._get('students', {'select': '*', 'order': 'created_at'})
 
-def create_student(data: dict):
-    data['id'] = str(uuid.uuid4())
-    return sb._post('students', data)
+def get_student(student_id: str) -> dict | None:
+    r = sb.get("students", {"id": eq(student_id), "select": "*"})
+    return r[0] if r else None
 
-def update_student(student_id: str, data: dict):
-    sb._patch('students', data, {'id': student_id})
+
+def get_all_students() -> list:
+    return sb.get("students", {"select": "*", "order": "name"})
+
+
+def create_student(data: dict) -> dict:
+    data = {"id": str(uuid.uuid4()), **data}
+    return sb.post("students", data)
+
+
+def update_student(student_id: str, data: dict) -> None:
+    sb.patch("students", data, {"id": eq(student_id)})
+
 
 # ── Заявки ────────────────────────────────────────────────────────────────────
 
-def create_application(data: dict):
-    data['id'] = str(uuid.uuid4())
-    return sb._post('applications', data)
-
-def get_application(app_id: str):
-    """Ищет заявку по UUID (с дефисами или без)"""
-    import logging
-    log = logging.getLogger(__name__)
-    # Восстанавливаем дефисы если их нет (32 hex символа -> UUID формат)
+def _uuid_from(app_id: str) -> str:
     clean = app_id.replace("-", "")
     if len(clean) == 32:
-        uuid_str = f"{clean[0:8]}-{clean[8:12]}-{clean[12:16]}-{clean[16:20]}-{clean[20:32]}"
-    else:
-        uuid_str = app_id
-    log.info(f"get_application: searching for id={uuid_str}")
-    try:
-        r = sb._get('applications', {'id': f'eq.{uuid_str}', 'select': '*'})
-        log.info(f"get_application: result={r}")
-        return r[0] if r else None
-    except Exception as e:
-        log.error(f"get_application error: {e}")
-        return None
+        return f"{clean[0:8]}-{clean[8:12]}-{clean[12:16]}-{clean[16:20]}-{clean[20:32]}"
+    return app_id
 
-def get_new_applications():
-    return sb._get('applications', {'status': 'eq.new', 'select': '*', 'order': 'created_at'})
 
-def update_application(app_id: str, status: str):
-    sb._patch('applications', {'status': status}, {'id': app_id})
+def create_application(data: dict) -> dict:
+    data = {"id": str(uuid.uuid4()), **data}
+    return sb.post("applications", data)
 
-def get_pending_application(telegram_id: int):
-    """Активная заявка ученика (статус new)"""
-    try:
-        r = sb._get('applications', {
-            'telegram_id': f'eq.{telegram_id}',
-            'status': 'eq.new',
-            'select': '*',
-            'order': 'created_at.desc',
-            'limit': '1',
-        })
-        return r[0] if r else None
-    except Exception:
-        return None
+
+def get_application(app_id: str) -> dict | None:
+    """Ищет заявку по UUID (с дефисами или без — в callback_data дефисы убраны)."""
+    r = sb.get("applications", {"id": eq(_uuid_from(app_id)), "select": "*"})
+    return r[0] if r else None
+
+
+def get_new_applications() -> list:
+    return sb.get("applications", {"status": "eq.new", "select": "*", "order": "created_at"})
+
+
+def update_application(app_id: str, status: str) -> None:
+    sb.patch("applications", {"status": status}, {"id": eq(_uuid_from(app_id))})
+
+
+def get_pending_application(telegram_id: int) -> dict | None:
+    """Активная анкета НОВОГО ученика (не запрос на занятие)."""
+    r = sb.get("applications", {"telegram_id": eq(telegram_id), "status": "eq.new",
+                                "select": "*", "order": "created_at.desc"})
+    return next((a for a in r if not logic.is_lesson_request(a)), None)
+
 
 # ── Занятия ───────────────────────────────────────────────────────────────────
 
+def get_session(session_id: str) -> dict | None:
+    r = sb.get("sessions", {"id": eq(session_id), "select": "*"})
+    return r[0] if r else None
 
 
-def get_sessions_for_date(date_str: str) -> list:
-    """Все занятия на конкретную дату"""
-    try:
-        return sb._get('sessions', {
-            'date': f'eq.{date_str}',
-            'select': '*',
-            'order': 'time',
-        })
-    except Exception:
-        return []
+def get_sessions_between(start: date, end: date, active_only: bool = True) -> list:
+    rows = sb.get("sessions", {"and": f"(date.gte.{start.isoformat()},date.lte.{end.isoformat()})",
+                               "select": "*", "order": "date,time"})
+    return [s for s in rows if is_active(s)] if active_only else rows
 
-def get_sessions_for_student(student_id: str):
-    return sb._get('sessions', {'student_id': f'eq.{student_id}', 'select': '*', 'order': 'date'})
 
-def add_session_direct(session: dict):
-    try:
-        sb._post('sessions', session, prefer='return=minimal')
-    except Exception as e:
-        pass
+def get_sessions_for_date(d: date) -> list:
+    return get_sessions_between(d, d)
 
-def get_upcoming_sessions(days_ahead: int = 1) -> list:
-    """Занятия сегодня и завтра (days_ahead=1) для напоминаний"""
-    from datetime import date, timedelta
-    today = date.today().isoformat()
-    target = (date.today() + timedelta(days=days_ahead)).isoformat()
-    # Берём занятия от сегодня до target включительно
-    result = []
-    for d in [today, target] if days_ahead >= 1 else [today]:
-        rows = sb._get('sessions', {
-            'date': f'eq.{d}',
-            'held': 'eq.false',
-            'select': '*,students(*)',
-        })
-        result.extend(rows)
-    # Убираем дубликаты если days_ahead=0
-    seen = set()
-    unique = []
-    for r in result:
-        if r['id'] not in seen:
-            seen.add(r['id'])
-            unique.append(r)
-    return unique
 
-def get_tomorrow_sessions():
-    tomorrow = (date.today() + timedelta(days=1)).isoformat()
-    return sb._get('sessions', {
-        'date': f'eq.{tomorrow}',
-        'held': 'eq.false',
-        'select': '*,students(*)',
-    })
+def get_sessions_for_student(student_id: str) -> list:
+    return sb.get("sessions", {"student_id": eq(student_id), "select": "*", "order": "date,time"})
+
+
+def get_upcoming_sessions_for_student(student_id: str) -> list:
+    """Предстоящие активные непроведённые занятия, по порядку."""
+    today = today_seoul().isoformat()
+    rows = sb.get("sessions", {"student_id": eq(student_id), "date": f"gte.{today}",
+                               "select": "*", "order": "date,time"})
+    return [s for s in rows if is_active(s) and not s.get("held")]
+
+
+def add_session(session: dict) -> None:
+    """Создаёт занятие. Ошибку НЕ глотает — вызывающий код должен её обработать."""
+    sb.post("sessions", {"id": str(uuid.uuid4()), "held": False, "paid": False,
+                         "status": "scheduled", **session}, prefer="return=minimal")
+
+
+def get_sessions_for_reminders() -> list:
+    """Активные непроведённые занятия сегодня и завтра (по Сеулу) вместе с учениками."""
+    today = today_seoul()
+    rows = sb.get("sessions", {"and": f"(date.gte.{today.isoformat()},date.lte.{(today + timedelta(days=1)).isoformat()})",
+                               "held": "eq.false", "select": "*,students(*)", "order": "date,time"})
+    return [s for s in rows if is_active(s)]
 
 
 # ── RPC атомарные операции ────────────────────────────────────────────────────
 
 def confirm_lesson_atomic(app_id: str, student_id: str, lesson_date: str,
-                           lesson_time: str, session_id: str) -> dict:
-    """
-    Атомарное подтверждение занятия через Supabase RPC.
-    Защищает от двойного бронирования и повторного подтверждения.
-    """
-    import logging
-    log = logging.getLogger(__name__)
-    import httpx
+                          lesson_time: str, session_id: str, duration: int) -> dict:
+    """Атомарное подтверждение (проверка пересечений + защита от двойного нажатия).
+    Если функции нет в базе — RpcMissing."""
+    return sb.rpc("confirm_lesson", {
+        "p_app_id": app_id, "p_student_id": student_id, "p_date": lesson_date,
+        "p_time": lesson_time, "p_session_id": session_id, "p_duration": duration,
+    })
 
-    headers = {**sb.headers, 'Prefer': 'return=representation'}
+
+def reschedule_lesson_atomic(old_session_id: str, new_session_id: str, student_id: str,
+                             new_date: str, new_time: str, reason: str, duration: int) -> dict:
+    return sb.rpc("reschedule_lesson", {
+        "p_old_session_id": old_session_id, "p_new_session_id": new_session_id,
+        "p_student_id": student_id, "p_new_date": new_date, "p_new_time": new_time,
+        "p_reason": reason or "", "p_duration": duration,
+    })
+
+
+def cancel_lesson_atomic(session_id: str, reason: str = "") -> dict:
     try:
-        with httpx.Client() as client:
-            r = client.post(
-                f"{sb.url}/rest/v1/rpc/confirm_lesson",
-                headers=headers,
-                json={
-                    'p_app_id':     app_id,
-                    'p_student_id': student_id,
-                    'p_date':       lesson_date,
-                    'p_time':       lesson_time,
-                    'p_session_id': session_id,
-                }
-            )
-            if r.status_code == 200:
-                result = r.json()
-                log.info(f"confirm_lesson_atomic: {result}")
-                return result
-            else:
-                log.error(f"confirm_lesson_atomic HTTP {r.status_code}: {r.text}")
-                return {'ok': False, 'reason': f'http_{r.status_code}'}
+        return sb.rpc("cancel_lesson", {"p_session_id": session_id, "p_reason": reason or ""})
+    except RpcMissing:
+        rows = sb.patch("sessions", {"status": "cancelled", "cancelled_at": datetime.utcnow().isoformat(),
+                                     "reschedule_reason": reason},
+                        {"id": eq(session_id), "status": "eq.scheduled"})
+        return {"ok": bool(rows), "reason": "" if rows else "not_found_or_not_scheduled"}
+
+
+# ── Настройки преподавателя (страница «Расписание» веб-панели) ────────────────
+
+def get_tutor_store() -> dict:
+    """Все ключи kt_s3_* из app_settings → {key: value}. Если таблицы нет — {}."""
+    try:
+        rows = sb.get("app_settings", {"key": "like.kt_s3_*", "select": "key,value"})
+        return {r["key"]: r["value"] for r in rows}
     except Exception as e:
-        log.error(f"confirm_lesson_atomic exception: {e}")
-        return {'ok': False, 'reason': str(e)}
+        log.warning("app_settings недоступна (%s) — используются настройки по умолчанию", e)
+        return {}
 
-def reschedule_lesson_atomic(old_session_id: str, new_session_id: str,
-                              student_id: str, new_date: str, new_time: str,
-                              reason: str = None) -> dict:
-    """Атомарный перенос занятия"""
-    import httpx
+
+# ── Оплата / долги ────────────────────────────────────────────────────────────
+
+def _safe_get(table: str, params: dict) -> list:
     try:
-        with httpx.Client() as client:
-            r = client.post(
-                f"{sb.url}/rest/v1/rpc/reschedule_lesson",
-                headers=sb.headers,
-                json={
-                    'p_old_session_id': old_session_id,
-                    'p_new_session_id': new_session_id,
-                    'p_student_id':     student_id,
-                    'p_new_date':       new_date,
-                    'p_new_time':       new_time,
-                    'p_reason':         reason or '',
-                }
-            )
-            return r.json() if r.status_code == 200 else {'ok': False, 'reason': f'http_{r.status_code}'}
+        return sb.get(table, params)
     except Exception as e:
-        return {'ok': False, 'reason': str(e)}
+        log.warning("%s fetch failed: %s", table, e)
+        return []
 
-def cancel_lesson_atomic(session_id: str, reason: str = None) -> dict:
-    """Атомарная отмена занятия"""
-    import httpx
-    try:
-        with httpx.Client() as client:
-            r = client.post(
-                f"{sb.url}/rest/v1/rpc/cancel_lesson",
-                headers=sb.headers,
-                json={'p_session_id': session_id, 'p_reason': reason or ''}
-            )
-            return r.json() if r.status_code == 200 else {'ok': False, 'reason': f'http_{r.status_code}'}
-    except Exception as e:
-        return {'ok': False, 'reason': str(e)}
 
-def get_active_sessions_for_student(student_id: str) -> list:
-    """Только активные (не отменённые и не перенесённые) занятия ученика"""
-    try:
-        return sb._get('sessions', {
-            'student_id': f'eq.{student_id}',
-            'status':     'eq.scheduled',
-            'select':     '*',
-            'order':      'date',
-        })
-    except Exception:
-        # Fallback если колонка status ещё не добавлена
-        return get_sessions_for_student(student_id)
+def get_student_debt(student: dict) -> int:
+    sid = student["id"]
+    sessions = get_sessions_for_student(sid)
+    monthly = _safe_get("monthly_payments", {"student_id": eq(sid), "select": "*"})
+    payments = _safe_get("payments", {"student_id": eq(sid), "select": "*"})
+    return logic.calc_debt(student, sessions, monthly, payments)
 
-def get_student_debt(student_id: str) -> int:
-    import logging
-    log = logging.getLogger(__name__)
-    try:
-        students = sb._get('students', {'id': f'eq.{student_id}', 'select': '*'})
-        if not students: return 0
-        student = students[0]
-        sessions = get_sessions_for_student(student_id)
-        payments = sb._get('monthly_payments', {'student_id': f'eq.{student_id}', 'select': '*'})
 
-        free_count = student.get('free_count', 0) if student.get('has_free') else 0
-        held = sorted([s for s in sessions if s.get('held')], key=lambda s: s['date'])
-        debt = 0
-
-        try:
-            student_payments = sb._get('payments', {'student_id': f'eq.{student_id}', 'select': '*'})
-            paid_amount = sum(int(p.get('amount', 0)) for p in student_payments)
-        except Exception as e:
-            log.warning(f"payments fetch failed: {e}")
-            paid_amount = 0
-
-        payment_type = student.get('payment_type', 'perSession')
-        frequency = student.get('frequency', '2x')
-
-        if payment_type == 'monthly':
-            paid_months = {(p['year'], p['month']) for p in payments if p.get('paid')}
-            months_with = set()
-            for i, s in enumerate(held):
-                if i >= free_count:
-                    y, m = int(s['date'][:4]), int(s['date'][5:7])
-                    months_with.add((y, m))
-            for ym in months_with:
-                if ym not in paid_months:
-                    debt += MONTHLY_RATES.get(frequency, 300000)
-        else:
-            rate = SESSION_RATES.get(frequency, 37500)
-            for i, s in enumerate(held):
-                if i >= free_count and not s.get('paid'):
-                    debt += rate
-
-        debt = max(0, debt - paid_amount)
-        log.info(f"debt for {student.get('name')}: {debt} (paid_amount={paid_amount})")
-        return debt
-    except Exception as e:
-        import logging as _log
-        _log.getLogger(__name__).error(f"get_student_debt error for {student_id}: {e}")
-        return 0
-
-def get_students_with_debt():
-    import logging
-    log = logging.getLogger(__name__)
+def get_students_with_debt() -> list:
+    """Все должники за 4 запроса (а не по 3 запроса на каждого ученика)."""
     students = get_all_students()
+    sessions = sb.get("sessions", {"held": "eq.true", "select": "*"})
+    monthly = _safe_get("monthly_payments", {"select": "*"})
+    payments = _safe_get("payments", {"select": "*"})
     result = []
     for s in students:
-        try:
-            debt = get_student_debt(s['id'])
-            if debt > 0:
-                result.append({**s, 'debt': debt})
-        except Exception as e:
-            log.warning(f"get_student_debt failed for {s.get('name')}: {e}")
+        debt = logic.calc_debt(s, sessions, monthly, payments)
+        if debt > 0:
+            result.append({**s, "debt": debt})
     return result
+
 
 # ── Постоянное расписание ученика ─────────────────────────────────────────────
 
 def get_student_schedule(student_id: str) -> list:
-    """Расписание ученика по дням недели"""
     try:
-        return sb._get('student_schedule', {
-            'student_id': f'eq.{student_id}',
-            'select': '*',
-            'order': 'dow'
-        })
+        return sb.get("student_schedule", {"student_id": eq(student_id), "select": "*", "order": "dow"})
     except Exception:
         return []
 
-def save_student_schedule(student_id: str, day_times: dict) -> None:
-    """Сохраняет расписание: day_times = {'0': '11:00', '2': '15:00'}"""
-    for dow_str, time in day_times.items():
-        try:
-            # Пробуем обновить существующую запись
-            existing = sb._get('student_schedule', {
-                'student_id': f'eq.{student_id}',
-                'dow': f'eq.{dow_str}'
-            })
-            if existing:
-                sb._patch('student_schedule', {'time': time}, {'id': existing[0]['id']})
-            else:
-                sb._post('student_schedule', {
-                    'id': str(uuid.uuid4()),
-                    'student_id': student_id,
-                    'dow': int(dow_str),
-                    'time': time,
-                }, prefer='return=minimal')
-        except Exception as e:
-            pass
 
-def _patch_session_status(session_id: str, status: str) -> None:
-    """Обновляет статус занятия"""
-    sb._patch('sessions', {'status': status, 'cancelled_at': 'now()'}, {'id': session_id})
+def get_all_schedules() -> list:
+    return _safe_get("student_schedule", {"select": "*"})
+
+
+def replace_student_schedule(student_id: str, day_times: dict) -> None:
+    """Полностью заменяет расписание: day_times = {'0': '11:00', '2': '15:00'}.
+    (Раньше удалённые дни недели оставались в базе.)"""
+    sb.delete("student_schedule", {"student_id": eq(student_id)})
+    rows = [{"id": str(uuid.uuid4()), "student_id": student_id, "dow": int(d), "time": t}
+            for d, t in day_times.items()]
+    if rows:
+        sb.post("student_schedule", rows, prefer="return=minimal")
+
+
+def delete_future_schedule_sessions(student_id: str, old_schedule: list) -> int:
+    """Удаляет будущие НЕпроведённые занятия, созданные по старому расписанию
+    (совпадают день недели и время). Разовые записи ученика не трогаются."""
+    pattern = {(int(r["dow"]), logic.normalize_time(r["time"])) for r in old_schedule}
+    if not pattern:
+        return 0
+    today = today_seoul().isoformat()
+    rows = sb.get("sessions", {"student_id": eq(student_id), "date": f"gte.{today}",
+                               "held": "eq.false", "status": "eq.scheduled", "select": "*"})
+    n = 0
+    for s in rows:
+        d = date.fromisoformat(str(s["date"])[:10])
+        if (d.weekday(), logic.normalize_time(s.get("time"))) in pattern:
+            sb.delete("sessions", {"id": eq(s["id"])})
+            n += 1
+    return n
+
+
+def fill_schedule_sessions(student_id: str, day_times: dict, start: date, end: date,
+                           duration: int, ignore_ids: set | None = None) -> tuple[int, list]:
+    """Создаёт занятия по расписанию на [start, end].
+    • Пропускает даты, где у ученика уже есть ЛЮБОЕ занятие (в т.ч. отменённое —
+      чтобы отменённые занятия не воскресали).
+    • Пропускает время, занятое другим учеником (возвращает список конфликтов).
+    • ignore_ids — ученики той же группы: их занятие в это время — общее, не конфликт.
+    Возвращает (создано, конфликты[(date, time, id_другого_ученика)])."""
+    planned = logic.schedule_dates(day_times, start, end)
+    if not planned:
+        return 0, []
+    all_rows = get_sessions_between(start, end, active_only=False)
+    own_dates = {str(s["date"])[:10] for s in all_rows if s.get("student_id") == student_id}
+    skip = {student_id} | set(ignore_ids or ())
+    active_others = [s for s in all_rows if is_active(s) and s.get("student_id") not in skip]
+    created, conflicts = 0, []
+    for d, t in planned:
+        ds = d.isoformat()
+        if ds in own_dates:
+            continue
+        st = logic.time_to_min(t)
+        clash = next((o for o in active_others if str(o["date"])[:10] == ds and logic.normalize_time(o.get("time"))
+                      and logic.overlaps(st, st + duration, logic.time_to_min(o["time"]),
+                                         logic.time_to_min(o["time"]) + duration)), None)
+        if clash:
+            conflicts.append((d, t, clash.get("student_id")))
+            continue
+        try:
+            add_session({"student_id": student_id, "date": ds, "time": t})
+            created += 1
+        except Exception as e:
+            log.error("Не удалось создать занятие %s %s: %s", ds, t, e)
+    return created, conflicts
+
+
+# ── Группы (ученики, которые занимаются вместе) ──────────────────────────────
+
+def get_groups() -> list:
+    return _safe_get("student_groups", {"select": "*", "order": "name"})
+
+
+def get_group(group_id: str) -> dict | None:
+    r = _safe_get("student_groups", {"id": eq(group_id), "select": "*"})
+    return r[0] if r else None
+
+
+def group_members(student: dict, all_students: list | None = None) -> list:
+    """Все ученики группы этого ученика (включая его самого). Без группы — [student]."""
+    gid = student.get("group_id")
+    if not gid:
+        return [student]
+    pool = all_students if all_students is not None else sb.get("students", {"group_id": eq(gid), "select": "*"})
+    members = [s for s in pool if s.get("group_id") == gid]
+    return members or [student]
+
+
+def create_group(name: str, member_ids: list) -> dict:
+    group = sb.post("student_groups", {"id": str(uuid.uuid4()), "name": name})
+    for sid in member_ids:
+        update_student(sid, {"group_id": group["id"]})
+    return group
+
+
+def dissolve_group(group_id: str) -> None:
+    sb.patch("students", {"group_id": None}, {"group_id": eq(group_id)})
+    sb.delete("student_groups", {"id": eq(group_id)})
+
+
+def update_group(group_id: str, data: dict) -> None:
+    sb.patch("student_groups", data, {"id": eq(group_id)})
+
+
+# ── Zoom ──────────────────────────────────────────────────────────────────────
+ZOOM_DEFAULT_KEY = "bot_zoom_link"
+
+
+def get_setting(key: str, default=None):
+    r = _safe_get("app_settings", {"key": eq(key), "select": "value"})
+    return r[0]["value"] if r else default
+
+
+def set_setting(key: str, value) -> None:
+    sb.post("app_settings", {"key": key, "value": value, "updated_at": datetime.utcnow().isoformat()},
+            prefer="resolution=merge-duplicates,return=minimal")
+
+
+def zoom_link_for(student: dict, groups_by_id: dict, default: str | None) -> str | None:
+    """Ссылка для ученика: ссылка группы → личная ссылка → общая ссылка."""
+    group = groups_by_id.get(student.get("group_id")) if student.get("group_id") else None
+    return (group or {}).get("zoom_link") or student.get("zoom_link") or default or None
+
+
+def get_sessions_for_zoom() -> list:
+    """Сегодняшние активные непроведённые занятия, по которым ссылка ещё не отправлена."""
+    today = today_seoul().isoformat()
+    rows = sb.get("sessions", {"date": eq(today), "held": "eq.false", "zoom_sent_at": "is.null",
+                               "select": "*,students(*)"})
+    return [s for s in rows if is_active(s)]
+
+
+def mark_zoom_sent(session_id: str) -> None:
+    sb.patch("sessions", {"zoom_sent_at": datetime.utcnow().isoformat()}, {"id": eq(session_id)})
+
+
+# ── Статус ученика ────────────────────────────────────────────────────────────
+STATUSES = {"active": "🟢 Активен", "waiting": "🟡 Ожидает", "paused": "⏸ Приостановлен"}
+
+
+def student_status(student: dict | None) -> str:
+    st = (student or {}).get("status") or "active"
+    return st if st in STATUSES else "active"
+
+
+def delete_future_sessions(student_id: str) -> int:
+    """Удаляет будущие (с сегодняшнего дня) непроведённые запланированные занятия ученика."""
+    rows = sb.get("sessions", {"student_id": eq(student_id), "date": f"gte.{today_seoul().isoformat()}",
+                               "held": "eq.false", "status": "eq.scheduled", "select": "id"})
+    for r in rows:
+        sb.delete("sessions", {"id": eq(r["id"])})
+    return len(rows)
+
+
+def set_student_status(student_id: str, status: str, horizon_days: int = 35) -> tuple[int, int, list]:
+    """Меняет статус. waiting/paused — будущие занятия убираются (расписание сохраняется);
+    active — занятия по расписанию сразу создаются заново. Возвращает (удалено, создано, конфликты)."""
+    if status not in STATUSES:
+        raise ValueError(status)
+    student = get_student(student_id)
+    if not student:
+        raise ValueError("student not found")
+    update_student(student_id, {"status": status, "status_changed_at": datetime.utcnow().isoformat()})
+    if status != "active":
+        return delete_future_sessions(student_id), 0, []
+    day_times = {}
+    for r in get_student_schedule(student_id):
+        tm = logic.normalize_time(r.get("time"))
+        if tm:
+            day_times[str(int(r["dow"]))] = tm
+    if not day_times:
+        return 0, 0, []
+    today = today_seoul()
+    mates = {m["id"] for m in group_members(student)}
+    created, conflicts = fill_schedule_sessions(student_id, day_times, today, today + timedelta(days=horizon_days),
+                                                logic.lesson_duration_min(get_tutor_store()), ignore_ids=mates)
+    return 0, created, conflicts

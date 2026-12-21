@@ -1,13 +1,18 @@
 """
-Korean Tutor Bot — v3
-Этап 1: новое меню, одиночное подтверждение, запись с проверкой окон
+Korean Tutor Bot — запись на занятия, расписание и оплаты.
+
+Ученик:  пробная заявка → преподаватель утверждает расписание → занятия создаются
+         автоматически; запись на разовые занятия, перенос, баланс, напоминания.
+Преподаватель: заявки, ученики, расписание, должники, рассылка напоминаний.
+Свободные окна берутся из страницы «Расписание» веб-панели (таблица app_settings).
 """
 import asyncio
 import logging
+import re
 import uuid
-import zoneinfo
-from datetime import datetime, date, timedelta
 import calendar as cal
+from datetime import date, datetime, timedelta
+from html import escape as h
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command, CommandStart
@@ -15,7 +20,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import (
-    Message, CallbackQuery,
+    Message, CallbackQuery, User,
     InlineKeyboardMarkup, InlineKeyboardButton,
     ReplyKeyboardMarkup, KeyboardButton,
 )
@@ -25,470 +30,576 @@ from config import (
     BOT_TOKEN, TUTOR_ID, TEXTS,
     WELCOME_TEXT, FORMAT_TEXT, PRICING_TEXT,
     PAYMENT_TERMS_TEXT, TRIAL_INFO_TEXT, CONTACT_TEXT,
-    LESSON_DURATION_MINUTES, LESSON_BUFFER_MINUTES,
-    MIN_BOOKING_DAYS_AHEAD, MAX_BOOKING_DAYS_AHEAD,
+    MIN_BOOKING_DAYS_AHEAD, PAYMENT_DETAILS, ZOOM_LEAD_MINUTES,
 )
 import db
+import logic
+from db import today_seoul, RpcMissing, SEOUL
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
 log = logging.getLogger(__name__)
 
+if not BOT_TOKEN:
+    raise SystemExit("BOT_TOKEN не задан. Добавьте переменные окружения (см. .env.example).")
+if not TUTOR_ID:
+    log.warning("TUTOR_CHAT_ID не задан — уведомления преподавателю отправляться не будут.")
+
 bot = Bot(token=BOT_TOKEN)
-dp  = Dispatcher(storage=MemoryStorage())
+dp = Dispatcher(storage=MemoryStorage())
 
-SEOUL = zoneinfo.ZoneInfo("Asia/Seoul")
+SCHEDULE_HORIZON_DAYS = 35      # на сколько дней вперёд создаются занятия по расписанию
+FREE_LESSONS_COUNT = 8
 
-# ── Вспомогательные функции дат ───────────────────────────────────────────────
+# ── Даты и форматирование ─────────────────────────────────────────────────────
 
-def today_seoul() -> date:
-    return datetime.now(SEOUL).date()
+DAYS_RU = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]
+DAYS_EN = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+MONTHS_RU = ["января", "февраля", "марта", "апреля", "мая", "июня",
+             "июля", "августа", "сентября", "октября", "ноября", "декабря"]
+MONTHS_EN = ["January", "February", "March", "April", "May", "June",
+             "July", "August", "September", "October", "November", "December"]
+
+
+def L(lang: str, ru: str, en: str) -> str:
+    return ru if lang == "ru" else en
+
+
+def fmt_date(d: date, lang: str = "ru") -> str:
+    return f"{d.day} {MONTHS_RU[d.month - 1]}" if lang == "ru" else f"{MONTHS_EN[d.month - 1]} {d.day}"
+
+
+def date_label(d: date, lang: str = "ru") -> str:
+    days = DAYS_RU if lang == "ru" else DAYS_EN
+    return f"{days[d.weekday()]}, {fmt_date(d, lang)}"
+
+
+def to_date(value) -> date:
+    return date.fromisoformat(str(value)[:10])
+
+
+def fmt_krw(n: int) -> str:
+    return f"{n:,}".replace(",", " ") + " ₩"
+
+
+def windows_word(n: int) -> str:
+    m10, m100 = n % 10, n % 100
+    if m10 == 1 and m100 != 11:
+        return "окно"
+    if 2 <= m10 <= 4 and not 12 <= m100 <= 14:
+        return "окна"
+    return "окон"
+
 
 def min_booking_date() -> date:
     return today_seoul() + timedelta(days=MIN_BOOKING_DAYS_AHEAD)
 
+
 def max_booking_date() -> date:
     t = today_seoul()
-    # +1 месяц
-    m = t.month + 1
-    y = t.year + (1 if m > 12 else 0)
-    m = m if m <= 12 else m - 12
-    last = cal.monthrange(y, m)[1]
-    d = min(t.day, last)
-    return date(y, m, d)
+    y, m = (t.year + 1, 1) if t.month == 12 else (t.year, t.month + 1)
+    return date(y, m, min(t.day, cal.monthrange(y, m)[1]))
 
-def time_to_min(t: str) -> int:
-    h, m = map(int, t.split(":"))
-    return h * 60 + m
 
-def min_to_time(m: int) -> str:
-    return f"{m // 60:02d}:{m % 60:02d}"
+def get_reminder_title(day_diff: int, lang: str) -> str | None:
+    def plural(n):
+        m10, m100 = n % 10, n % 100
+        if m10 == 1 and m100 != 11:
+            return "день"
+        if 2 <= m10 <= 4 and not 12 <= m100 <= 14:
+            return "дня"
+        return "дней"
+    if day_diff < 0:
+        return None
+    if lang == "ru":
+        return {0: "Сегодня у вас занятие", 1: "Завтра у вас занятие",
+                2: "Через два дня у вас занятие"}.get(day_diff, f"У вас занятие через {day_diff} {plural(day_diff)}")
+    return {0: "You have a lesson today", 1: "You have a lesson tomorrow",
+            2: "You have a lesson in two days"}.get(day_diff, f"You have a lesson in {day_diff} days")
 
-def fmt_date(d: date) -> str:
-    months = ["января","февраля","марта","апреля","мая","июня",
-              "июля","августа","сентября","октября","ноября","декабря"]
-    return f"{d.day} {months[d.month-1]}"
+
+USERNAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{3,31}$")
+
+
+def user_link(user_id: int, name: str, username: str | None = None) -> str:
+    """HTML-ссылка на пользователя (работает и без username)."""
+    base = f'<a href="tg://user?id={user_id}">{h(name or str(user_id))}</a>'
+    return f"{base} (@{h(username)})" if username else base
+
+
+def get_lang(user: User) -> str:
+    lc = user.language_code or "ru"
+    return "ru" if lc.startswith("ru") else "en"
+
+
+def user_lang(user: User, student: dict | None = None) -> str:
+    if student and student.get("telegram_lang") in ("ru", "en"):
+        return student["telegram_lang"]
+    return get_lang(user)
+
+
+def t(lang: str, key: str, **kwargs) -> str:
+    text = TEXTS.get(lang, TEXTS["ru"]).get(key, TEXTS["ru"].get(key, key))
+    return text.format(**kwargs) if kwargs else text
+
+
+def is_tutor(user_id: int) -> bool:
+    return bool(TUTOR_ID) and user_id == TUTOR_ID
+
+
+async def notify_tutor(text: str, **kwargs) -> None:
+    if not TUTOR_ID:
+        return
+    try:
+        await bot.send_message(TUTOR_ID, text, parse_mode="HTML", **kwargs)
+    except Exception as e:
+        log.error("Не удалось отправить сообщение преподавателю: %s", e)
+
+
+async def safe_send(chat_id: int, text: str, **kwargs) -> bool:
+    try:
+        await bot.send_message(chat_id, text, **kwargs)
+        return True
+    except Exception as e:
+        log.warning("Не удалось отправить сообщение %s: %s", chat_id, e)
+        return False
+
+
+async def show(target: Message | CallbackQuery, text: str, **kwargs) -> None:
+    """Для callback — редактирует сообщение с кнопкой, для сообщения — отвечает."""
+    if isinstance(target, CallbackQuery):
+        try:
+            await target.message.edit_text(text, **kwargs)
+        except Exception:
+            await target.message.answer(text, **kwargs)
+    else:
+        await target.answer(text, **kwargs)
 
 # ── FSM ───────────────────────────────────────────────────────────────────────
 
+
 class ApplyForm(StatesGroup):
-    lang     = State()
-    name     = State()
-    level    = State()
-    frequency= State()
-    wishes   = State()
+    lang = State()
+    name = State()
+    level = State()
+    frequency = State()
+    wishes = State()
     username = State()
-    message  = State()
+    message = State()
+
 
 class BookLesson(StatesGroup):
-    """Запись на занятие(я) существующим учеником"""
-    date_select  = State()
-    time_select  = State()
-    more_or_done = State()  # добавить ещё или подтвердить
-    confirm      = State()
-
-
-class RescheduleLesson(StatesGroup):
-    select_session = State()  # выбор занятия для переноса
-    date_select    = State()  # новая дата
-    time_select    = State()  # новое время
-    confirm        = State()  # подтверждение
-
-class ContactTeacher(StatesGroup):
-    waiting_message = State()
-
-class ScheduleSetup(StatesGroup):
-    select_app = State()
-    frequency  = State()
-    days       = State()
-    day_times  = State()
-    has_free   = State()
-    confirm    = State()
+    date_select = State()
+    time_select = State()
+    more_or_done = State()
 
 
 class RescheduleLesson(StatesGroup):
     session_select = State()
-    date_select    = State()
-    time_select    = State()
-    confirm        = State()
+    date_select = State()
+    time_select = State()
+    confirm = State()
+
+
+class ContactTeacher(StatesGroup):
+    waiting_message = State()
+
+
+class ScheduleSetup(StatesGroup):
+    frequency = State()
+    days = State()
+    day_times = State()
+    has_free = State()
+    payment_type = State()
+    confirm = State()
+
+
+class GroupForm(StatesGroup):
+    select = State()
+    source = State()
+
+
+class ZoomForm(StatesGroup):
+    link = State()
+
 
 class RemindForm(StatesGroup):
-    type_select    = State()
+    type_select = State()
     student_select = State()
 
 # ── Клавиатуры ────────────────────────────────────────────────────────────────
 
-DAYS_RU = ["Пн","Вт","Ср","Чт","Пт","Сб","Вс"]
-DAYS_EN = ["Mon","Tue","Wed","Thu","Fri","Sat","Sun"]
+
+BTN = {
+    "next_lesson": {"📅 Моё следующее занятие", "📅 My next lesson"},
+    "book": {"🗓 Записаться на занятие", "🗓 Book a lesson"},
+    "balance": {"💰 Мой баланс", "💰 My balance", "💳 Оплата", "💳 Payment"},
+    "reschedule": {"🔄 Перенести занятие", "🔄 Reschedule lesson"},
+    "cancel_app": {"🚫 Отозвать заявку", "🚫 Cancel application"},
+}
+
 
 def tutor_kb() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(keyboard=[
-        [KeyboardButton(text="📋 Заявки"),     KeyboardButton(text="👥 Ученики")],
+        [KeyboardButton(text="📋 Заявки"), KeyboardButton(text="👥 Ученики")],
         [KeyboardButton(text="📅 Расписание"), KeyboardButton(text="💸 Должники")],
-        [KeyboardButton(text="📣 Рассылка"),   KeyboardButton(text="❓ Помощь")],
-    ], resize_keyboard=True, persistent=True)
+        [KeyboardButton(text="👥 Пары и группы"), KeyboardButton(text="💻 Zoom")],
+        [KeyboardButton(text="📣 Рассылка"), KeyboardButton(text="❓ Помощь")],
+    ], resize_keyboard=True, is_persistent=True)
 
-def student_kb(lang: str, has_pending: bool = False, has_upcoming: bool = False) -> ReplyKeyboardMarkup:
+
+def student_kb(lang: str, has_upcoming: bool = False) -> ReplyKeyboardMarkup:
     if lang == "ru":
         rows = [
             [KeyboardButton(text="📅 Моё следующее занятие"), KeyboardButton(text="🗓 Записаться на занятие")],
-            [KeyboardButton(text="📚 Формат занятий"),        KeyboardButton(text="💳 Стоимость и оплата")],
-            [KeyboardButton(text="💬 Связаться с преподавателем")],
+            [KeyboardButton(text="💰 Мой баланс"), KeyboardButton(text="💳 Стоимость и оплата")],
+            [KeyboardButton(text="📚 Формат занятий"), KeyboardButton(text="💬 Связаться с преподавателем")],
         ]
         if has_upcoming:
-            rows.insert(2, [KeyboardButton(text="🔄 Перенести занятие")])
-        if has_pending:
-            rows.append([KeyboardButton(text="🚫 Отозвать заявку")])
+            rows.insert(1, [KeyboardButton(text="🔄 Перенести занятие")])
     else:
         rows = [
-            [KeyboardButton(text="📅 My next lesson"),    KeyboardButton(text="🗓 Book a lesson")],
-            [KeyboardButton(text="📚 Lesson format"),     KeyboardButton(text="💳 Pricing & payment")],
-            [KeyboardButton(text="💬 Contact teacher")],
+            [KeyboardButton(text="📅 My next lesson"), KeyboardButton(text="🗓 Book a lesson")],
+            [KeyboardButton(text="💰 My balance"), KeyboardButton(text="💳 Pricing & payment")],
+            [KeyboardButton(text="📚 Lesson format"), KeyboardButton(text="💬 Contact teacher")],
         ]
         if has_upcoming:
-            rows.insert(2, [KeyboardButton(text="🔄 Reschedule lesson")])
-        if has_pending:
-            rows.append([KeyboardButton(text="🚫 Cancel application")])
-    return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True, persistent=True)
+            rows.insert(1, [KeyboardButton(text="🔄 Reschedule lesson")])
+    return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True, is_persistent=True)
 
-def new_user_kb(lang: str) -> ReplyKeyboardMarkup:
+
+def new_user_kb(lang: str, has_pending: bool = False) -> ReplyKeyboardMarkup:
     if lang == "ru":
         rows = [
             [KeyboardButton(text="🌱 Записаться на пробное занятие")],
             [KeyboardButton(text="📚 Формат занятий"), KeyboardButton(text="💳 Стоимость занятий")],
             [KeyboardButton(text="📌 Условия оплаты"), KeyboardButton(text="💬 Связаться с преподавателем")],
         ]
+        if has_pending:
+            rows.append([KeyboardButton(text="🚫 Отозвать заявку")])
     else:
         rows = [
             [KeyboardButton(text="🌱 Apply for a trial lesson")],
             [KeyboardButton(text="📚 Lesson format"), KeyboardButton(text="💳 Pricing")],
             [KeyboardButton(text="📌 Payment terms"), KeyboardButton(text="💬 Contact teacher")],
         ]
-    return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True, persistent=True)
+        if has_pending:
+            rows.append([KeyboardButton(text="🚫 Cancel application")])
+    return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True, is_persistent=True)
+
+
+def menu_for(user: User) -> tuple[str, ReplyKeyboardMarkup]:
+    """Язык и правильная клавиатура для пользователя."""
+    if is_tutor(user.id):
+        return "ru", tutor_kb()
+    student = db.get_student_by_telegram(user.id)
+    lang = user_lang(user, student)
+    if student:
+        upcoming = db.get_upcoming_sessions_for_student(student["id"])
+        return lang, student_kb(lang, has_upcoming=bool(upcoming))
+    pending = db.get_pending_application(user.id)
+    return lang, new_user_kb(lang, has_pending=bool(pending))
+
 
 def days_kb(selected: list) -> InlineKeyboardMarkup:
-    buttons = []
-    row = []
+    buttons, row = [], []
     for i, day in enumerate(DAYS_RU):
-        check = "✅ " if i in selected else ""
-        row.append(InlineKeyboardButton(text=f"{check}{day}", callback_data=f"tday_{i}"))
+        row.append(InlineKeyboardButton(text=f"{'✅ ' if i in selected else ''}{day}", callback_data=f"tday_{i}"))
         if len(row) == 4:
-            buttons.append(row); row = []
-    if row: buttons.append(row)
+            buttons.append(row)
+            row = []
+    if row:
+        buttons.append(row)
     buttons.append([InlineKeyboardButton(text="✓ Готово", callback_data="tdays_done")])
     return InlineKeyboardMarkup(inline_keyboard=buttons)
 
-# ── Проверка окон ─────────────────────────────────────────────────────────────
 
-def get_free_slots(target_date: date, work_start: str = "10:00", work_end: str = "22:00") -> list[str]:
-    """
-    Возвращает список свободных окон для записи на target_date.
-    Учитывает: занятия учеников (таблица sessions) + длительность урока.
-    """
-    try:
-        booked = db.get_sessions_for_date(target_date.isoformat())
-    except Exception:
-        booked = []
+def cancel_btn(lang: str, data: str) -> list:
+    return [InlineKeyboardButton(text=L(lang, "❌ Отмена", "❌ Cancel"), callback_data=data)]
 
-    duration = LESSON_DURATION_MINUTES
-    buffer   = LESSON_BUFFER_MINUTES
-    ws = time_to_min(work_start)
-    we = time_to_min(work_end)
+# ── Свободные окна ────────────────────────────────────────────────────────────
 
-    # Список занятых отрезков с буфером
-    busy = []
-    for s in booked:
-        if s.get("time"):
-            start = time_to_min(s["time"])
-            end   = start + duration + buffer
-            busy.append((start, end))
-    busy.sort()
 
-    # Генерируем кандидатов каждые 30 минут
-    slots = []
-    t = ws
-    while t + duration <= we:
-        t_end = t + duration
-        # Проверяем пересечение
-        conflict = False
-        for (bs, be) in busy:
-            if t < be and t_end > bs:
-                conflict = True
-                break
-        if not conflict:
-            slots.append(min_to_time(t))
-        t += 30
-
-    return slots
-
-def get_available_dates(days_count: int = 31) -> list[tuple]:
-    """Возвращает список (date, free_slots) для дат от min до max"""
+def _availability(start: date, end: date, exclude_session_id: str | None = None,
+                  extra_busy: list | None = None) -> list[tuple[date, list[str]]]:
+    """[(дата, ['11:00', …]), …] — только даты, где есть свободное время.
+    Окна = слоты преподавателя из веб-панели минус занятия всех учеников."""
+    if start > end:
+        return []
+    store = db.get_tutor_store()
+    excl = {exclude_session_id} if isinstance(exclude_session_id, str) else set(exclude_session_id or ())
+    sessions = [s for s in db.get_sessions_between(start, end) if s.get("id") not in excl]
+    for ds, tm in extra_busy or []:
+        sessions.append({"date": ds, "time": tm, "status": "scheduled"})
+    by_date: dict[str, list] = {}
+    for s in sessions:
+        by_date.setdefault(str(s["date"])[:10], []).append(s)
     result = []
-    d = min_booking_date()
-    max_d = max_booking_date()
-    while d <= max_d:
-        slots = get_free_slots(d)
+    d = start
+    while d <= end:
+        slots = logic.free_slots_for_date(store, d, by_date.get(d.isoformat(), []))
         if slots:
             result.append((d, slots))
         d += timedelta(days=1)
     return result
 
-def find_next_available(from_date: date) -> tuple | None:
-    """Ищет ближайшую дату со свободными окнами"""
-    d = from_date + timedelta(days=1)
-    max_d = max_booking_date()
-    while d <= max_d:
-        slots = get_free_slots(d)
-        if slots:
-            return (d, slots)
-        d += timedelta(days=1)
-    return None
 
-# ── Вспомогательные ───────────────────────────────────────────────────────────
+def available_dates(exclude_session_id=None, extra_busy=None):
+    return _availability(min_booking_date(), max_booking_date(), exclude_session_id, extra_busy)
 
-def get_lang(user) -> str:
-    lc = user.language_code or "ru"
-    return "en" if not lc.startswith("ru") else "ru"
 
-def t(lang: str, key: str, **kwargs) -> str:
-    text = TEXTS[lang].get(key, TEXTS["ru"].get(key, key))
-    return text.format(**kwargs) if kwargs else text
+def free_slots_on(d: date, exclude_session_id=None, extra_busy=None) -> list[str]:
+    if d < min_booking_date() or d > max_booking_date():
+        return []
+    r = _availability(d, d, exclude_session_id, extra_busy)
+    return r[0][1] if r else []
 
-def get_reminder_title(day_diff: int, lang: str) -> str | None:
-    def pluralize(n):
-        m10, m100 = n % 10, n % 100
-        if m10 == 1 and m100 != 11: return "день"
-        if 2 <= m10 <= 4 and not (12 <= m100 <= 14): return "дня"
-        return "дней"
 
-    if day_diff < 0: return None
-    if lang == "ru":
-        if day_diff == 0: return "Сегодня у вас занятие"
-        if day_diff == 1: return "Завтра у вас занятие"
-        if day_diff == 2: return "Через два дня у вас занятие"
-        return f"У вас занятие через {day_diff} {pluralize(day_diff)}"
-    else:
-        if day_diff == 0: return "You have a lesson today"
-        if day_diff == 1: return "You have a lesson tomorrow"
-        if day_diff == 2: return "You have a lesson in two days"
-        return f"You have a lesson in {day_diff} days"
+def dates_keyboard(available, prefix: str, lang: str, cancel_data: str) -> InlineKeyboardMarkup:
+    buttons, row = [], []
+    for d, slots in available:
+        n = len(slots)
+        label = f"{date_label(d, lang)} · {n} {windows_word(n) if lang == 'ru' else ('slot' if n == 1 else 'slots')}"
+        row.append(InlineKeyboardButton(text=label, callback_data=f"{prefix}{d.isoformat()}"))
+        if len(row) == 2:
+            buttons.append(row)
+            row = []
+    if row:
+        buttons.append(row)
+    buttons.append(cancel_btn(lang, cancel_data))
+    return InlineKeyboardMarkup(inline_keyboard=buttons)
 
-def get_day_diff(lesson_date_str: str) -> int:
+
+def times_keyboard(slots, prefix: str, lang: str, back_data: str, cancel_data: str) -> InlineKeyboardMarkup:
+    buttons, row = [], []
+    for slot in slots:
+        row.append(InlineKeyboardButton(text=f"⏰ {slot}", callback_data=f"{prefix}{slot}"))
+        if len(row) == 3:
+            buttons.append(row)
+            row = []
+    if row:
+        buttons.append(row)
+    buttons.append([InlineKeyboardButton(text=L(lang, "🔙 Другая дата", "🔙 Other date"), callback_data=back_data)])
+    buttons.append(cancel_btn(lang, cancel_data))
+    return InlineKeyboardMarkup(inline_keyboard=buttons)
+
+# ── Группы: общее занятие ─────────────────────────────────────────────────────
+
+
+def lesson_sessions(session: dict) -> list:
+    """Общее занятие группы: записи всех участников группы в ту же дату и время
+    (включая эту). Для ученика без группы — [session]."""
+    student = db.get_student(session["student_id"])
+    if not student or not student.get("group_id"):
+        return [session]
+    members = {m["id"] for m in db.group_members(student)}
+    tm = logic.normalize_time(session.get("time"))
+    same = [s for s in db.get_sessions_for_date(to_date(session["date"]))
+            if s["student_id"] in members and not s.get("held") and logic.normalize_time(s.get("time")) == tm]
+    return same or [session]
+
+
+def apply_schedule(targets: list, day_times: dict, duration: int, replace_old: bool,
+                   group_ids: set | None = None) -> tuple[int, list, int]:
+    """Ставит одинаковое постоянное расписание всем ученикам из targets (ученик или группа).
+    Возвращает (создано, конфликты, удалено старых)."""
     today = today_seoul()
-    ld = date.fromisoformat(lesson_date_str[:10])
-    return (ld - today).days
+    ignore = {t["id"] for t in targets} | set(group_ids or ())
+    created, conflicts, removed = 0, [], 0
+    for st in targets:
+        if replace_old:
+            removed += db.delete_future_schedule_sessions(st["id"], db.get_student_schedule(st["id"]))
+        db.replace_student_schedule(st["id"], day_times)
+        c, k = db.fill_schedule_sessions(st["id"], day_times, today, today + timedelta(days=SCHEDULE_HORIZON_DAYS),
+                                         duration, ignore_ids=ignore)
+        created += c
+        conflicts += k
+    return created, conflicts, removed
 
-# ── /start ────────────────────────────────────────────────────────────────────
+# ── /start и меню ─────────────────────────────────────────────────────────────
+
 
 @dp.message(CommandStart())
 async def cmd_start(msg: Message, state: FSMContext):
-    # Не сбрасываем FSM если есть активное состояние — только если это явный /start
     await state.clear()
-
-    if msg.from_user.id == TUTOR_ID:
+    if is_tutor(msg.from_user.id):
         await msg.answer("👩‍🏫 Панель преподавателя", reply_markup=tutor_kb())
         return
+    lang, kb = menu_for(msg.from_user)
+    await msg.answer(WELCOME_TEXT[lang], reply_markup=kb)
 
-    lang = get_lang(msg.from_user)
-    student = db.get_student_by_telegram(msg.from_user.id)
-
-    if student:
-        lang = student.get("telegram_lang", lang)
-        pending = db.get_pending_application(msg.from_user.id)
-        sessions = db.get_sessions_for_student(student["id"])
-        today_str = today_seoul().isoformat()
-        upcoming = [s for s in sessions if s.get("date","") >= today_str and not s.get("held") and s.get("status","scheduled") != "cancelled"]
-        await msg.answer(
-            WELCOME_TEXT[lang],
-            reply_markup=student_kb(lang, has_pending=bool(pending), has_upcoming=bool(upcoming))
-        )
-    else:
-        await msg.answer(WELCOME_TEXT[lang], reply_markup=new_user_kb(lang))
-
-# ── Информационные разделы ────────────────────────────────────────────────────
 
 def info_kb(lang: str, buttons: list) -> InlineKeyboardMarkup:
     rows = [[InlineKeyboardButton(text=b[0], callback_data=b[1])] for b in buttons]
-    rows.append([InlineKeyboardButton(
-        text="⬅️ Главное меню" if lang=="ru" else "⬅️ Main menu",
-        callback_data="go_main_menu"
-    )])
+    rows.append([InlineKeyboardButton(text=L(lang, "⬅️ Главное меню", "⬅️ Main menu"), callback_data="go_main_menu")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
 
 @dp.callback_query(F.data == "go_main_menu")
 async def cb_main_menu(cb: CallbackQuery, state: FSMContext):
     await state.clear()
-    lang = get_lang(cb.from_user)
-    student = db.get_student_by_telegram(cb.from_user.id)
-    if student:
-        lang = student.get("telegram_lang", lang)
-        pending = db.get_pending_application(cb.from_user.id)
-        await cb.message.answer(WELCOME_TEXT[lang], reply_markup=student_kb(lang, has_pending=bool(pending)))
-    else:
-        await cb.message.answer(WELCOME_TEXT[lang], reply_markup=new_user_kb(lang))
+    lang, kb = menu_for(cb.from_user)
+    await cb.message.answer(WELCOME_TEXT[lang], reply_markup=kb)
     await cb.answer()
+
+# ── Информационные разделы ────────────────────────────────────────────────────
+
+
+def _format_kb(lang):
+    return info_kb(lang, [
+        [L(lang, "💳 Посмотреть стоимость", "💳 View pricing"), "show_pricing"],
+        [L(lang, "🌱 Записаться на пробное занятие", "🌱 Apply for trial"), "show_trial"],
+    ])
+
+
+def _pricing_kb(lang):
+    return info_kb(lang, [
+        [L(lang, "📌 Условия оплаты", "📌 Payment terms"), "show_payment_terms"],
+        [L(lang, "📚 Формат занятий", "📚 Lesson format"), "show_format_cb"],
+        [L(lang, "🌱 Записаться на пробное занятие", "🌱 Apply for trial"), "show_trial"],
+    ])
+
+
+def _terms_kb(lang):
+    return _format_kb(lang)
+
+
+def _trial_kb(lang):
+    return info_kb(lang, [
+        [L(lang, "📝 Оставить заявку", "📝 Apply now"), "start_apply"],
+        [L(lang, "💳 Стоимость занятий", "💳 Pricing"), "show_pricing"],
+    ])
+
 
 @dp.message(F.text.in_({"📚 Формат занятий", "📚 Lesson format"}))
 async def show_format(msg: Message):
     lang = "ru" if "Формат" in msg.text else "en"
-    kb = info_kb(lang, [
-        ["💳 Посмотреть стоимость" if lang=="ru" else "💳 View pricing", "show_pricing"],
-        ["🌱 Записаться на пробное занятие" if lang=="ru" else "🌱 Apply for trial", "show_trial"],
-    ])
-    await msg.answer(FORMAT_TEXT[lang], parse_mode="HTML", reply_markup=kb)
+    await msg.answer(FORMAT_TEXT[lang], parse_mode="HTML", reply_markup=_format_kb(lang))
+
 
 @dp.message(F.text.in_({"💳 Стоимость занятий", "💳 Стоимость и оплата", "💳 Pricing", "💳 Pricing & payment"}))
 async def show_pricing(msg: Message):
-    lang = "ru" if any(r in msg.text for r in ["Стоимость", "Оплата"]) else "en"
-    kb = info_kb(lang, [
-        ["📌 Условия оплаты" if lang=="ru" else "📌 Payment terms", "show_payment_terms"],
-        ["📚 Формат занятий" if lang=="ru" else "📚 Lesson format", "show_format_cb"],
-        ["🌱 Записаться на пробное занятие" if lang=="ru" else "🌱 Apply for trial", "show_trial"],
-    ])
-    await msg.answer(PRICING_TEXT[lang], parse_mode="HTML", reply_markup=kb)
+    lang = "ru" if "Стоимость" in msg.text else "en"
+    await msg.answer(PRICING_TEXT[lang], parse_mode="HTML", reply_markup=_pricing_kb(lang))
+
 
 @dp.message(F.text.in_({"📌 Условия оплаты", "📌 Payment terms"}))
 async def show_payment_terms(msg: Message):
     lang = "ru" if "Условия" in msg.text else "en"
-    kb = info_kb(lang, [
-        ["💳 Посмотреть стоимость" if lang=="ru" else "💳 View pricing", "show_pricing"],
-        ["🌱 Записаться на пробное занятие" if lang=="ru" else "🌱 Apply for trial", "show_trial"],
-    ])
-    await msg.answer(PAYMENT_TERMS_TEXT[lang], parse_mode="HTML", reply_markup=kb)
+    await msg.answer(PAYMENT_TERMS_TEXT[lang], parse_mode="HTML", reply_markup=_terms_kb(lang))
+
 
 @dp.message(F.text.in_({"🌱 Записаться на пробное занятие", "🌱 Apply for a trial lesson"}))
 async def show_trial(msg: Message):
     lang = "ru" if "пробное" in msg.text.lower() else "en"
-    kb = info_kb(lang, [
-        ["📝 Оставить заявку" if lang=="ru" else "📝 Apply now", "start_apply"],
-        ["💳 Стоимость занятий" if lang=="ru" else "💳 Pricing", "show_pricing"],
-    ])
-    await msg.answer(TRIAL_INFO_TEXT[lang], parse_mode="HTML", reply_markup=kb)
+    await msg.answer(TRIAL_INFO_TEXT[lang], parse_mode="HTML", reply_markup=_trial_kb(lang))
 
-# Callbacks для информационных разделов
+
+def _cb_lang(cb: CallbackQuery) -> str:
+    return user_lang(cb.from_user, db.get_student_by_telegram(cb.from_user.id))
+
+
 @dp.callback_query(F.data == "show_pricing")
 async def cb_pricing(cb: CallbackQuery):
-    lang = get_lang(cb.from_user)
-    kb = info_kb(lang, [
-        ["📌 Условия оплаты" if lang=="ru" else "📌 Payment terms", "show_payment_terms"],
-        ["🌱 Записаться на пробное занятие" if lang=="ru" else "🌱 Apply for trial", "show_trial"],
-    ])
-    await cb.message.edit_text(PRICING_TEXT[lang], parse_mode="HTML", reply_markup=kb)
+    lang = _cb_lang(cb)
+    await show(cb, PRICING_TEXT[lang], parse_mode="HTML", reply_markup=_pricing_kb(lang))
     await cb.answer()
+
 
 @dp.callback_query(F.data == "show_payment_terms")
 async def cb_payment_terms(cb: CallbackQuery):
-    lang = get_lang(cb.from_user)
-    kb = info_kb(lang, [
-        ["💳 Посмотреть стоимость" if lang=="ru" else "💳 View pricing", "show_pricing"],
-        ["🌱 Записаться на пробное занятие" if lang=="ru" else "🌱 Apply for trial", "show_trial"],
-    ])
-    await cb.message.edit_text(PAYMENT_TERMS_TEXT[lang], parse_mode="HTML", reply_markup=kb)
+    lang = _cb_lang(cb)
+    await show(cb, PAYMENT_TERMS_TEXT[lang], parse_mode="HTML", reply_markup=_terms_kb(lang))
     await cb.answer()
+
 
 @dp.callback_query(F.data == "show_trial")
 async def cb_trial(cb: CallbackQuery):
-    lang = get_lang(cb.from_user)
-    kb = info_kb(lang, [
-        ["📝 Оставить заявку" if lang=="ru" else "📝 Apply now", "start_apply"],
-        ["💳 Стоимость занятий" if lang=="ru" else "💳 Pricing", "show_pricing"],
-    ])
-    await cb.message.edit_text(TRIAL_INFO_TEXT[lang], parse_mode="HTML", reply_markup=kb)
+    lang = _cb_lang(cb)
+    await show(cb, TRIAL_INFO_TEXT[lang], parse_mode="HTML", reply_markup=_trial_kb(lang))
     await cb.answer()
+
 
 @dp.callback_query(F.data == "show_format_cb")
 async def cb_format(cb: CallbackQuery):
-    lang = get_lang(cb.from_user)
-    kb = info_kb(lang, [
-        ["💳 Посмотреть стоимость" if lang=="ru" else "💳 View pricing", "show_pricing"],
-        ["🌱 Записаться на пробное занятие" if lang=="ru" else "🌱 Apply for trial", "show_trial"],
-    ])
-    await cb.message.edit_text(FORMAT_TEXT[lang], parse_mode="HTML", reply_markup=kb)
+    lang = _cb_lang(cb)
+    await show(cb, FORMAT_TEXT[lang], parse_mode="HTML", reply_markup=_format_kb(lang))
     await cb.answer()
 
 # ── Связь с преподавателем ────────────────────────────────────────────────────
 
+
 @dp.message(F.text.in_({"💬 Связаться с преподавателем", "💬 Contact teacher"}))
-async def show_contact(msg: Message, state: FSMContext):
+async def show_contact(msg: Message):
     lang = "ru" if "Связаться" in msg.text else "en"
     kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(
-            text="✍️ Написать сообщение" if lang=="ru" else "✍️ Write a message",
-            callback_data="write_to_teacher"
-        )],
-        [InlineKeyboardButton(
-            text="⬅️ Главное меню" if lang=="ru" else "⬅️ Main menu",
-            callback_data="go_main_menu"
-        )],
+        [InlineKeyboardButton(text=L(lang, "✍️ Написать сообщение", "✍️ Write a message"), callback_data=f"write_to_teacher_{lang}")],
+        [InlineKeyboardButton(text=L(lang, "⬅️ Главное меню", "⬅️ Main menu"), callback_data="go_main_menu")],
     ])
     await msg.answer(CONTACT_TEXT[lang], parse_mode="HTML", reply_markup=kb)
 
-@dp.callback_query(F.data == "write_to_teacher")
+
+@dp.callback_query(F.data.startswith("write_to_teacher"))
 async def cb_write_teacher(cb: CallbackQuery, state: FSMContext):
-    lang = get_lang(cb.from_user)
-    text = "✍️ Напишите ваш вопрос:" if lang=="ru" else "✍️ Write your question:"
-    await cb.message.edit_text(text)
+    lang = cb.data.rsplit("_", 1)[-1] if cb.data.count("_") >= 3 else _cb_lang(cb)
+    await show(cb, L(lang, "✍️ Напишите ваш вопрос одним сообщением:", "✍️ Write your question in one message:"))
     await state.update_data(lang=lang)
     await state.set_state(ContactTeacher.waiting_message)
     await cb.answer()
+
 
 @dp.message(ContactTeacher.waiting_message)
 async def receive_contact_message(msg: Message, state: FSMContext):
     data = await state.get_data()
     lang = data.get("lang", "ru")
     user = msg.from_user
-    username = f"@{user.username}" if user.username else f"ID:{user.id}"
-
-    await bot.send_message(
-        TUTOR_ID,
-        f"💬 <b>Сообщение от ученика</b>\n\n"
-        f"👤 {user.full_name} ({username})\n\n"
-        f"📝 {msg.text}",
-        parse_mode="HTML"
-    )
-    reply = "Сообщение отправлено 🌿\n\nПреподаватель ответит вам при первой возможности." if lang=="ru" \
-        else "Message sent 🌿\n\nThe teacher will reply at the earliest opportunity."
-
-    student = db.get_student_by_telegram(msg.from_user.id)
-    pending = db.get_pending_application(msg.from_user.id) if not student else None
-    kb = student_kb(lang, has_pending=bool(pending)) if student else new_user_kb(lang)
-    await msg.answer(reply, reply_markup=kb)
+    await notify_tutor(f"💬 <b>Сообщение от ученика</b>\n\n👤 {user_link(user.id, user.full_name, user.username)}\n\n"
+                       f"📝 {h(msg.text or msg.caption or '(не текст — см. пересланное ниже)')}")
+    if not msg.text and TUTOR_ID:
+        try:
+            await msg.forward(TUTOR_ID)
+        except Exception:
+            pass
     await state.clear()
+    _, kb = menu_for(user)
+    await msg.answer(L(lang, "Сообщение отправлено 🌿\n\nПреподаватель ответит вам при первой возможности.",
+                       "Message sent 🌿\n\nThe teacher will reply at the earliest opportunity."), reply_markup=kb)
 
-# ── /apply — заявка ───────────────────────────────────────────────────────────
+# ── Заявка нового ученика (пробное занятие) ───────────────────────────────────
 
-async def start_apply_flow(msg_or_cb, state: FSMContext, lang: str):
-    """Запускает анкету — используется из кнопки и callback"""
-    student = db.get_student_by_telegram(
-        msg_or_cb.from_user.id if hasattr(msg_or_cb, 'from_user') else msg_or_cb.message.from_user.id
-    )
+
+async def start_apply_flow(target: Message | CallbackQuery, state: FSMContext, lang: str):
+    student = db.get_student_by_telegram(target.from_user.id)
     if student:
-        # Существующий ученик → записаться на занятие
-        await start_book_lesson(msg_or_cb, state, student, lang)
+        # Существующий ученик → запись на занятие
+        await start_book_lesson(target, state, student, user_lang(target.from_user, student))
         return
-
-    await state.update_data(lang=lang)
+    if db.get_pending_application(target.from_user.id):
+        await show(target, L(lang, "⏳ Ваша заявка уже на рассмотрении. Преподаватель скоро свяжется с вами.",
+                             "⏳ Your application is already being reviewed. The teacher will contact you soon."))
+        if isinstance(target, CallbackQuery):
+            await target.answer()
+        return
+    await state.clear()
     kb = InlineKeyboardMarkup(inline_keyboard=[[
         InlineKeyboardButton(text="🇷🇺 Русский", callback_data="lang_ru"),
         InlineKeyboardButton(text="🇺🇸 English", callback_data="lang_en"),
     ]])
-    text = "Выберите язык / Choose language:"
-    if hasattr(msg_or_cb, 'message'):
-        await msg_or_cb.message.edit_text(text, reply_markup=kb)
-        await msg_or_cb.answer()
-    else:
-        await msg_or_cb.answer(text, reply_markup=kb)
+    await show(target, "Выберите язык / Choose language:", reply_markup=kb)
+    if isinstance(target, CallbackQuery):
+        await target.answer()
     await state.set_state(ApplyForm.lang)
+
 
 @dp.message(Command("apply"))
 @dp.message(F.text.in_({"📝 Записаться на занятия", "📝 Apply for lessons"}))
 async def cmd_apply(msg: Message, state: FSMContext):
-    lang = get_lang(msg.from_user)
-    await start_apply_flow(msg, state, lang)
+    await start_apply_flow(msg, state, get_lang(msg.from_user))
+
 
 @dp.callback_query(F.data == "start_apply")
 async def cb_start_apply(cb: CallbackQuery, state: FSMContext):
-    lang = get_lang(cb.from_user)
-    await start_apply_flow(cb, state, lang)
+    await start_apply_flow(cb, state, get_lang(cb.from_user))
+
 
 @dp.callback_query(ApplyForm.lang, F.data.startswith("lang_"))
 async def apply_lang(cb: CallbackQuery, state: FSMContext):
@@ -498,228 +609,210 @@ async def apply_lang(cb: CallbackQuery, state: FSMContext):
     await state.set_state(ApplyForm.name)
     await cb.answer()
 
+
+async def _need_text(msg: Message, lang: str) -> bool:
+    if msg.text and msg.text.strip():
+        return True
+    await msg.answer(L(lang, "Пожалуйста, ответьте текстом.", "Please reply with text."))
+    return False
+
+
 @dp.message(ApplyForm.name)
 async def apply_name(msg: Message, state: FSMContext):
-    data = await state.get_data(); lang = data["lang"]
-    await state.update_data(name=msg.text)
+    lang = (await state.get_data()).get("lang", "ru")
+    if not await _need_text(msg, lang):
+        return
+    await state.update_data(name=msg.text.strip()[:100])
     await msg.answer(t(lang, "ask_level"))
     await state.set_state(ApplyForm.level)
 
+
 @dp.message(ApplyForm.level)
 async def apply_level(msg: Message, state: FSMContext):
-    data = await state.get_data(); lang = data["lang"]
-    await state.update_data(level=msg.text)
+    lang = (await state.get_data()).get("lang", "ru")
+    if not await _need_text(msg, lang):
+        return
+    await state.update_data(level=msg.text.strip()[:100])
     kb = InlineKeyboardMarkup(inline_keyboard=[[
-        InlineKeyboardButton(text=t(lang,"freq_2x"), callback_data="freq_2x"),
-        InlineKeyboardButton(text=t(lang,"freq_3x"), callback_data="freq_3x"),
+        InlineKeyboardButton(text=t(lang, "freq_2x"), callback_data="freq_2x"),
+        InlineKeyboardButton(text=t(lang, "freq_3x"), callback_data="freq_3x"),
     ]])
     await msg.answer(t(lang, "ask_frequency"), reply_markup=kb)
     await state.set_state(ApplyForm.frequency)
 
+
 @dp.callback_query(ApplyForm.frequency, F.data.startswith("freq_"))
 async def apply_freq(cb: CallbackQuery, state: FSMContext):
-    data = await state.get_data(); lang = data["lang"]
+    lang = (await state.get_data()).get("lang", "ru")
     await state.update_data(frequency=cb.data.split("_")[1])
     await cb.message.edit_text(t(lang, "ask_time"))
     await state.set_state(ApplyForm.wishes)
     await cb.answer()
 
+
 @dp.message(ApplyForm.wishes)
 async def apply_wishes(msg: Message, state: FSMContext):
-    data = await state.get_data(); lang = data["lang"]
-    await state.update_data(wishes=msg.text)
-    ask = ("Укажите ваш Telegram username (например @username)\nЭто нужно чтобы преподаватель мог написать вам напрямую."
-           if lang=="ru" else
-           "Please share your Telegram username (e.g. @username)\nSo the teacher can contact you directly.")
-    await msg.answer(ask)
+    lang = (await state.get_data()).get("lang", "ru")
+    if not await _need_text(msg, lang):
+        return
+    await state.update_data(wishes=msg.text.strip()[:500])
+    if msg.from_user.username:
+        # username уже известен из Telegram — не спрашиваем
+        await state.update_data(username=msg.from_user.username)
+        await msg.answer(t(lang, "ask_message"))
+        await state.set_state(ApplyForm.message)
+        return
+    await msg.answer(L(lang,
+                       "Укажите ваш Telegram username (например @username), чтобы преподаватель мог написать вам.\n"
+                       "Если username нет — напишите «нет».",
+                       "Please share your Telegram username (e.g. @username) so the teacher can contact you.\n"
+                       "If you don't have one, write «no»."))
     await state.set_state(ApplyForm.username)
+
 
 @dp.message(ApplyForm.username)
 async def apply_username(msg: Message, state: FSMContext):
-    data = await state.get_data(); lang = data["lang"]
-    username = msg.text.strip().lstrip('@') if msg.text.strip() not in ('-','нет','no','—') else None
-    await state.update_data(username=username or msg.from_user.username)
+    lang = (await state.get_data()).get("lang", "ru")
+    if not await _need_text(msg, lang):
+        return
+    raw = msg.text.strip().lstrip("@")
+    username = raw if USERNAME_RE.match(raw) else None
+    await state.update_data(username=username)
     await msg.answer(t(lang, "ask_message"))
     await state.set_state(ApplyForm.message)
 
+
 @dp.message(ApplyForm.message)
 async def apply_done(msg: Message, state: FSMContext):
-    data = await state.get_data(); lang = data["lang"]
-    tg_username = data.get('username') or msg.from_user.username
-    app = db.create_application({
-        "telegram_id":    msg.from_user.id,
-        "name":           data["name"],
-        "level":          data.get("level"),
-        "frequency":      data.get("frequency"),
-        "preferred_time": data.get("wishes"),
-        "message":        msg.text if msg.text.lower() not in ("нет","no","-") else None,
-        "lang":           lang,
-        "status":         "new",
-        "username":       tg_username,
-    })
-
-    pending = db.get_pending_application(msg.from_user.id)
-    await msg.answer(t(lang, "applied"), reply_markup=new_user_kb(lang) if not db.get_student_by_telegram(msg.from_user.id)
-                     else student_kb(lang, has_pending=True))
-
-    freq_label = {"2x":"2 раза/нед","3x":"3 раза/нед"}.get(data.get("frequency",""),"")
-    username_line = f"@{tg_username}" if tg_username else f"ID: {msg.from_user.id}"
-    notif = (
-        f"📬 <b>Новая заявка!</b>\n\n"
-        f"👤 {data['name']}\n"
-        f"📊 Уровень: {data.get('level','—')}\n"
-        f"📅 Частота: {freq_label}\n"
-        f"⏰ Пожелания: {data.get('wishes','—')}\n"
-        f"💬 {msg.text}\n"
-        f"🌐 {'🇷🇺' if lang=='ru' else '🇺🇸'}\n"
-        f"✉️ {username_line}"
-    )
-    kb = None
-    if tg_username:
-        kb = InlineKeyboardMarkup(inline_keyboard=[[
-            InlineKeyboardButton(text=f"✉️ Написать @{tg_username}", url=f"https://t.me/{tg_username}")
-        ]])
-    await bot.send_message(TUTOR_ID, notif, parse_mode="HTML", reply_markup=kb)
+    data = await state.get_data()
+    lang = data.get("lang", "ru")
+    if not await _need_text(msg, lang):
+        return
+    text = msg.text.strip()
+    extra = None if text.lower() in ("нет", "no", "-", "—") else text[:1000]
+    tg_username = data.get("username")
+    try:
+        app = db.create_application({
+            "telegram_id": msg.from_user.id,
+            "name": data.get("name", msg.from_user.full_name),
+            "level": data.get("level"),
+            "frequency": data.get("frequency"),
+            "preferred_time": data.get("wishes"),
+            "message": extra,
+            "lang": lang,
+            "status": "new",
+            "kind": "trial",
+            "username": tg_username,
+        })
+    except Exception as e:
+        log.error("create_application failed: %s", e)
+        await msg.answer(L(lang, "😔 Не удалось отправить заявку. Попробуйте позже или напишите преподавателю.",
+                           "😔 Could not send the application. Please try again later or contact the teacher."))
+        await state.clear()
+        return
     await state.clear()
+    await msg.answer(t(lang, "applied"), reply_markup=new_user_kb(lang, has_pending=True))
+
+    freq_label = {"2x": "2 раза/нед", "3x": "3 раза/нед"}.get(data.get("frequency", ""), "—")
+    notif = (
+        f"📬 <b>Новая заявка на пробное занятие!</b>\n\n"
+        f"👤 {h(data.get('name', ''))}\n"
+        f"📊 Уровень: {h(data.get('level') or '—')}\n"
+        f"📅 Частота: {freq_label}\n"
+        f"⏰ Удобное время: {h(data.get('wishes') or '—')}\n"
+        f"💬 {h(extra or '—')}\n"
+        f"🌐 {'🇷🇺' if lang == 'ru' else '🇺🇸'}\n"
+        f"✉️ {user_link(msg.from_user.id, msg.from_user.full_name, tg_username)}"
+    )
+    buttons = [
+        [InlineKeyboardButton(text="✅ Утвердить и составить расписание", callback_data=f"pickapp_{app['id']}")],
+        [InlineKeyboardButton(text="❌ Отклонить", callback_data=f"rejapp_{app['id']}")],
+    ]
+    if tg_username:
+        buttons.append([InlineKeyboardButton(text=f"✉️ Написать @{tg_username}", url=f"https://t.me/{tg_username}")])
+    await notify_tutor(notif, reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
 
 # ── Запись на занятие (существующий ученик) ───────────────────────────────────
 
-async def start_book_lesson(msg_or_cb, state: FSMContext, student: dict, lang: str):
-    """Показывает календарь доступных дат"""
-    available = get_available_dates()
+
+async def start_book_lesson(target: Message | CallbackQuery, state: FSMContext, student: dict, lang: str,
+                            keep_selection: bool = False):
+    data = await state.get_data() if keep_selection else {}
+    selected = data.get("selected_slots", [])
+    available = available_dates(extra_busy=[(s["date"], s["time"]) for s in selected])
     if not available:
-        text = ("К сожалению, в ближайший месяц свободных окон нет.\n\nОтправить заявку преподавателю?"
-                if lang=="ru" else
-                "Unfortunately, there are no available slots in the next month.\n\nSend a request to the teacher?")
+        text = L(lang, "К сожалению, в ближайший месяц свободных окон нет.\n\nОтправить запрос преподавателю?",
+                 "Unfortunately, there are no available slots in the next month.\n\nSend a request to the teacher?")
         kb = InlineKeyboardMarkup(inline_keyboard=[[
-            InlineKeyboardButton(text="📩 Отправить заявку" if lang=="ru" else "📩 Send request",
-                                 callback_data="book_no_slots_request"),
-            InlineKeyboardButton(text="❌ Отмена" if lang=="ru" else "❌ Cancel",
-                                 callback_data="book_cancel"),
+            InlineKeyboardButton(text=L(lang, "📩 Отправить запрос", "📩 Send request"), callback_data="book_no_slots_request"),
+            InlineKeyboardButton(text=L(lang, "❌ Отмена", "❌ Cancel"), callback_data="book_cancel"),
         ]])
-        if hasattr(msg_or_cb, 'message'):
-            await msg_or_cb.message.edit_text(text, reply_markup=kb)
-            await msg_or_cb.answer()
-        else:
-            await msg_or_cb.answer(text, reply_markup=kb)
+        if selected:
+            kb.inline_keyboard.insert(0, [InlineKeyboardButton(
+                text=L(lang, f"✅ Отправить выбранное ({len(selected)})", f"✅ Send selected ({len(selected)})"),
+                callback_data="book_confirm")])
+            await state.set_state(BookLesson.more_or_done)
+        await show(target, text, reply_markup=kb)
+        if isinstance(target, CallbackQuery):
+            await target.answer()
         return
 
-    await state.update_data(student_id=student["id"], student_name=student["name"], lang=lang)
-
-    # Показываем до 10 ближайших дат кнопками
-    days_ru = ["Пн","Вт","Ср","Чт","Пт","Сб","Вс"]
-    buttons = []
-    for d, slots in available[:14]:
-        dow = days_ru[d.weekday()]
-        label = f"{dow} {fmt_date(d)} — {len(slots)} окн{'о' if len(slots)==1 else 'а' if len(slots)<5 else 'ов'}"
-        buttons.append([InlineKeyboardButton(text=label, callback_data=f"bookdate_{d.isoformat()}")])
-    buttons.append([InlineKeyboardButton(text="❌ Отмена" if lang=="ru" else "❌ Cancel",
-                                         callback_data="book_cancel")])
-
-    text = ("📅 <b>Выберите дату занятия</b>\n\nЗапись доступна минимум за 2 дня и не более чем на месяц вперёд."
-            if lang=="ru" else
-            "📅 <b>Choose a lesson date</b>\n\nBooking is available at least 2 days in advance, up to 1 month ahead.")
-
-    if hasattr(msg_or_cb, 'message'):
-        await msg_or_cb.message.edit_text(text, parse_mode="HTML",
-                                           reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
-        await msg_or_cb.answer()
-    else:
-        await msg_or_cb.answer(text, parse_mode="HTML",
-                                reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
+    if not keep_selection:
+        await state.clear()
+    await state.update_data(student_id=student["id"], student_name=student["name"], lang=lang,
+                            selected_slots=selected)
+    text = L(lang,
+             f"📅 <b>Выберите дату занятия</b>\n\nЗапись доступна минимум за {MIN_BOOKING_DAYS_AHEAD} дня и не более чем на месяц вперёд.",
+             f"📅 <b>Choose a lesson date</b>\n\nBooking is available at least {MIN_BOOKING_DAYS_AHEAD} days in advance, up to 1 month ahead.")
+    await show(target, text, parse_mode="HTML", reply_markup=dates_keyboard(available, "bookdate_", lang, "book_cancel"))
+    if isinstance(target, CallbackQuery):
+        await target.answer()
     await state.set_state(BookLesson.date_select)
 
-@dp.message(F.text.in_({"🗓 Записаться на занятие", "🗓 Book a lesson"}))
+
+@dp.message(F.text.in_(BTN["book"]))
 async def cmd_book_lesson(msg: Message, state: FSMContext):
-    lang = get_lang(msg.from_user)
     student = db.get_student_by_telegram(msg.from_user.id)
+    lang = user_lang(msg.from_user, student)
     if not student:
-        await msg.answer("Вы ещё не зарегистрированы. Подайте заявку." if lang=="ru"
-                         else "You are not registered yet. Please apply.")
+        await msg.answer(L(lang, "Вы ещё не зарегистрированы. Оставьте заявку на пробное занятие 🌱",
+                           "You are not registered yet. Please apply for a trial lesson 🌱"),
+                         reply_markup=new_user_kb(lang))
         return
-    lang = student.get("telegram_lang", lang)
     await start_book_lesson(msg, state, student, lang)
+
 
 @dp.callback_query(BookLesson.date_select, F.data.startswith("bookdate_"))
 async def book_date_selected(cb: CallbackQuery, state: FSMContext):
-    date_str = cb.data.replace("bookdate_", "")
-    selected_date = date.fromisoformat(date_str)
     data = await state.get_data()
     lang = data.get("lang", "ru")
-
-    # Проверяем ограничение по дате
-    if selected_date < min_booking_date():
-        await cb.answer("Эта дата недоступна для записи." if lang=="ru"
-                        else "This date is not available.", show_alert=True)
-        return
-
-    slots = get_free_slots(selected_date)
+    selected_date = date.fromisoformat(cb.data.replace("bookdate_", ""))
+    selected = data.get("selected_slots", [])
+    slots = free_slots_on(selected_date, extra_busy=[(s["date"], s["time"]) for s in selected])
     if not slots:
-        # Ищем ближайшую свободную дату
-        next_avail = find_next_available(selected_date)
-        if next_avail:
-            nd, ns = next_avail
-            days_ru = ["Пн","Вт","Ср","Чт","Пт","Сб","Вс"]
-            text = (f"На {fmt_date(selected_date)} свободного времени нет.\n\n"
-                    f"Ближайшая доступная дата — {days_ru[nd.weekday()]}, {fmt_date(nd)}\n"
-                    f"Свободные окна: {', '.join(ns[:5])}"
-                    if lang=="ru" else
-                    f"No available slots on {fmt_date(selected_date)}.\n\n"
-                    f"Next available date — {nd.strftime('%A')}, {fmt_date(nd)}\n"
-                    f"Available times: {', '.join(ns[:5])}")
-            kb = InlineKeyboardMarkup(inline_keyboard=[
-                [InlineKeyboardButton(
-                    text=f"📅 Показать время на {fmt_date(nd)}" if lang=="ru" else f"📅 Show times on {fmt_date(nd)}",
-                    callback_data=f"bookdate_{nd.isoformat()}"
-                )],
-                [InlineKeyboardButton(text="🔙 Другая дата" if lang=="ru" else "🔙 Other date",
-                                      callback_data="book_back_to_dates")],
-                [InlineKeyboardButton(text="❌ Отмена" if lang=="ru" else "❌ Cancel",
-                                      callback_data="book_cancel")],
-            ])
-            await cb.message.edit_text(text, reply_markup=kb)
-        else:
-            text = ("К сожалению, в ближайший месяц свободных окон нет."
-                    if lang=="ru" else "No available slots in the next month.")
-            await cb.message.edit_text(text)
-        await cb.answer()
+        await cb.answer(L(lang, "На эту дату свободного времени уже нет. Выберите другую дату.",
+                          "No free time left on this date. Please choose another."), show_alert=True)
         return
-
-    await state.update_data(selected_date=date_str)
-
-    # Показываем свободные окна кнопками
-    buttons = []
-    row = []
-    for slot in slots:
-        row.append(InlineKeyboardButton(text=f"⏰ {slot}", callback_data=f"booktime_{slot}"))
-        if len(row) == 3:
-            buttons.append(row); row = []
-    if row: buttons.append(row)
-
-    days_ru = ["Пн","Вт","Ср","Чт","Пт","Сб","Вс"]
-    dow = days_ru[selected_date.weekday()]
-    buttons.append([InlineKeyboardButton(text="🔙 Другая дата" if lang=="ru" else "🔙 Other date",
-                                         callback_data="book_back_to_dates")])
-    buttons.append([InlineKeyboardButton(text="❌ Отмена" if lang=="ru" else "❌ Cancel",
-                                         callback_data="book_cancel")])
-
-    text = (f"📅 <b>{dow}, {fmt_date(selected_date)}</b>\n\nВыберите удобное время:"
-            if lang=="ru" else
-            f"📅 <b>{selected_date.strftime('%A')}, {fmt_date(selected_date)}</b>\n\nChoose a time:")
-    await cb.message.edit_text(text, parse_mode="HTML",
-                               reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
+    await state.update_data(selected_date=selected_date.isoformat())
+    await cb.message.edit_text(
+        L(lang, f"📅 <b>{date_label(selected_date, lang)}</b>\n\nВыберите удобное время:",
+          f"📅 <b>{date_label(selected_date, lang)}</b>\n\nChoose a time:"),
+        parse_mode="HTML", reply_markup=times_keyboard(slots, "booktime_", lang, "book_back_to_dates", "book_cancel"))
     await state.set_state(BookLesson.time_select)
     await cb.answer()
 
-@dp.callback_query(BookLesson.date_select, F.data == "book_back_to_dates")
+
 @dp.callback_query(BookLesson.time_select, F.data == "book_back_to_dates")
+@dp.callback_query(BookLesson.more_or_done, F.data == "book_add_more")
 async def book_back_to_dates(cb: CallbackQuery, state: FSMContext):
     data = await state.get_data()
-    lang = data.get("lang", "ru")
     student = db.get_student_by_telegram(cb.from_user.id)
-    if student:
-        await start_book_lesson(cb, state, student, lang)
-    await cb.answer()
+    if not student:
+        await state.clear()
+        await cb.answer()
+        return
+    await start_book_lesson(cb, state, student, data.get("lang", "ru"), keep_selection=True)
+
 
 @dp.callback_query(BookLesson.time_select, F.data.startswith("booktime_"))
 async def book_time_selected(cb: CallbackQuery, state: FSMContext):
@@ -727,544 +820,508 @@ async def book_time_selected(cb: CallbackQuery, state: FSMContext):
     data = await state.get_data()
     lang = data.get("lang", "ru")
     selected_date = date.fromisoformat(data["selected_date"])
-
-    # Повторная проверка доступности
-    slots = get_free_slots(selected_date)
-    if time_str not in slots:
-        await cb.answer("Это время уже занято. Выберите другое." if lang=="ru"
-                        else "This time is no longer available.", show_alert=True)
+    selected = data.get("selected_slots", [])
+    if time_str not in free_slots_on(selected_date, extra_busy=[(s["date"], s["time"]) for s in selected]):
+        await cb.answer(L(lang, "Это время уже занято. Выберите другое.", "This time is no longer available."),
+                        show_alert=True)
         return
 
-    days_ru = ["Пн","Вт","Ср","Чт","Пт","Сб","Вс"]
-    dow = days_ru[selected_date.weekday()]
-    slot_label = f"{dow}, {fmt_date(selected_date)} {time_str}"
-
-    # Добавляем в список выбранных слотов
-    selected_slots = data.get("selected_slots", [])
-    selected_slots.append({"date": data["selected_date"], "time": time_str, "label": slot_label})
-    await state.update_data(selected_time=time_str, selected_slots=selected_slots)
-
-    # Показываем что выбрано и спрашиваем — ещё или подтвердить
-    slots_text = "\n".join(f"  • {s['label']}" for s in selected_slots)
-    text = (
-        f"✅ Добавлено: <b>{slot_label}</b>\n\n"
-        f"📋 <b>Выбранные занятия ({len(selected_slots)}):</b>\n{slots_text}\n\n"
-        f"Добавить ещё занятие или отправить запрос?"
-        if lang=="ru" else
-        f"✅ Added: <b>{slot_label}</b>\n\n"
-        f"📋 <b>Selected lessons ({len(selected_slots)}):</b>\n{slots_text}\n\n"
-        f"Add another lesson or send request?"
-    )
+    selected.append({"date": selected_date.isoformat(), "time": time_str})
+    await state.update_data(selected_slots=selected)
+    lines = "\n".join(f"  • {date_label(date.fromisoformat(s['date']), lang)} {s['time']}" for s in selected)
+    added = f"{date_label(selected_date, lang)} {time_str}"
+    text = L(lang,
+             f"✅ Добавлено: <b>{added}</b>\n\n📋 <b>Выбранные занятия ({len(selected)}):</b>\n{lines}\n\n"
+             f"Добавить ещё занятие или отправить запрос?",
+             f"✅ Added: <b>{added}</b>\n\n📋 <b>Selected lessons ({len(selected)}):</b>\n{lines}\n\n"
+             f"Add another lesson or send the request?")
     kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(
-            text="➕ Добавить ещё занятие" if lang=="ru" else "➕ Add another lesson",
-            callback_data="book_add_more"
-        )],
-        [InlineKeyboardButton(
-            text=f"✅ Отправить запрос ({len(selected_slots)} зан.)" if lang=="ru"
-                 else f"✅ Send request ({len(selected_slots)} lessons)",
-            callback_data="book_confirm"
-        )],
-        [InlineKeyboardButton(text="❌ Отмена" if lang=="ru" else "❌ Cancel",
-                              callback_data="book_cancel")],
+        [InlineKeyboardButton(text=L(lang, "➕ Добавить ещё занятие", "➕ Add another lesson"), callback_data="book_add_more")],
+        [InlineKeyboardButton(text=L(lang, f"✅ Отправить запрос ({len(selected)})", f"✅ Send request ({len(selected)})"),
+                              callback_data="book_confirm")],
+        cancel_btn(lang, "book_cancel"),
     ])
     await cb.message.edit_text(text, parse_mode="HTML", reply_markup=kb)
     await state.set_state(BookLesson.more_or_done)
     await cb.answer()
 
 
-@dp.callback_query(BookLesson.more_or_done, F.data == "book_add_more")
-async def book_add_more(cb: CallbackQuery, state: FSMContext):
-    data = await state.get_data()
-    lang = data.get("lang", "ru")
-    student = db.get_student_by_telegram(cb.from_user.id)
-    if student:
-        await start_book_lesson(cb, state, student, lang)
-    await cb.answer()
-
 @dp.callback_query(BookLesson.more_or_done, F.data == "book_confirm")
-async def book_confirm_multi(cb: CallbackQuery, state: FSMContext):
-    await book_confirmed(cb, state)
-
-@dp.callback_query(BookLesson.confirm, F.data == "book_confirm")
 async def book_confirmed(cb: CallbackQuery, state: FSMContext):
     data = await state.get_data()
     lang = data.get("lang", "ru")
-    student_id = data["student_id"]
-    student_name = data["student_name"]
+    student_id, student_name = data["student_id"], data["student_name"]
+    selected = data.get("selected_slots", [])
 
-    # Берём все выбранные слоты (или один если выбран один)
-    selected_slots = data.get("selected_slots", [])
-    if not selected_slots:
-        # Fallback на одиночный слот
-        selected_slots = [{"date": data.get("selected_date",""), "time": data.get("selected_time",""),
-                           "label": f"{data.get('selected_date','')} {data.get('selected_time','')}"}]
+    # Финальная проверка: каждое время ещё свободно (и не пересекается с другими выбранными)
+    valid, invalid = [], []
+    for slot in selected:
+        free = free_slots_on(date.fromisoformat(slot["date"]), extra_busy=[(s["date"], s["time"]) for s in valid])
+        (valid if slot["time"] in free else invalid).append(slot)
 
-    # Финальная проверка каждого слота
-    days_ru = ["Пн","Вт","Ср","Чт","Пт","Сб","Вс"]
-    valid_slots = []
-    invalid_slots = []
-    for slot in selected_slots:
-        d = date.fromisoformat(slot["date"])
-        slots_available = get_free_slots(d)
-        if slot["time"] in slots_available:
-            valid_slots.append(slot)
-        else:
-            invalid_slots.append(slot)
-
-    if not valid_slots:
-        await cb.answer(
-            "Все выбранные слоты уже заняты." if lang=="ru"
-            else "All selected slots are taken.", show_alert=True)
+    if not valid:
         await state.clear()
+        await cb.message.edit_text(L(lang, "😔 Все выбранные окна уже заняты. Попробуйте выбрать другое время.",
+                                     "😔 All selected slots are already taken. Please choose another time."))
+        await cb.answer()
         return
 
-    # Создаём заявки для каждого валидного слота
-    notif_lines = []
-    buttons = []
-    for slot in valid_slots:
-        app_id = str(uuid.uuid4())
-        req_id = app_id.replace("-", "")
+    lines, buttons = [], []
+    for slot in valid:
         d = date.fromisoformat(slot["date"])
-        dow = days_ru[d.weekday()]
-        date_fmt = f"{dow}, {fmt_date(d)}"
-
-        db.create_application({
-            "id":             app_id,
-            "telegram_id":    cb.from_user.id,
-            "name":           student_name,
-            "level":          "",
-            "frequency":      slot["time"],
-            "preferred_time": f"{slot['date']} {slot['time']}",
-            "message":        student_id,
-            "lang":           lang,
-            "status":         "new",
-            "username":       str(cb.from_user.id),
-        })
-        notif_lines.append(f"  📅 {date_fmt} ⏰ {slot['time']}")
+        try:
+            app = db.create_application({
+                "telegram_id": cb.from_user.id, "name": student_name, "kind": "lesson",
+                "student_id": student_id, "session_date": slot["date"], "session_time": slot["time"],
+                "preferred_time": f"{slot['date']} {slot['time']}", "lang": lang, "status": "new",
+                "username": cb.from_user.username,
+            })
+        except Exception as e:
+            log.error("lesson request create failed: %s", e)
+            invalid.append(slot)
+            continue
+        req = app["id"].replace("-", "")
+        lines.append(f"  📅 {date_label(d, lang)} ⏰ {slot['time']}")
         buttons.append([
-            InlineKeyboardButton(
-                text=f"✅ {date_fmt} {slot['time']}",
-                callback_data=f"apl_{req_id}"
-            ),
-            InlineKeyboardButton(text="❌", callback_data=f"rjl_{req_id}"),
+            InlineKeyboardButton(text=f"✅ {date_label(d)} {slot['time']}", callback_data=f"apl_{req}"),
+            InlineKeyboardButton(text="❌", callback_data=f"rjl_{req}"),
         ])
-
-    # Подтверждение ученику
-    slots_text = "\n".join(notif_lines)
-    warn = ""
-    if invalid_slots:
-        warn = ("\n\n⚠️ Некоторые слоты уже заняты и не были включены."
-                if lang=="ru" else "\n\n⚠️ Some slots were already taken and excluded.")
-
-    await cb.message.edit_text(
-        f"✅ Запрос отправлен!\n\n"
-        f"📋 Выбранные занятия ({len(valid_slots)}):\n{slots_text}{warn}\n\n"
-        f"Ожидайте подтверждения от преподавателя."
-        if lang=="ru" else
-        f"✅ Request sent!\n\n"
-        f"📋 Selected lessons ({len(valid_slots)}):\n{slots_text}{warn}\n\n"
-        f"Please wait for the teacher's confirmation."
-    )
-
-    # Уведомление преподавателю
-    notif = (
-        f"📬 <b>Запрос на {'занятие' if len(valid_slots)==1 else str(len(valid_slots))+' занятия'}!</b>\n\n"
-        f"👤 {student_name}\n{slots_text}"
-    )
-    await bot.send_message(TUTOR_ID, notif, parse_mode="HTML",
-                           reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
     await state.clear()
+
+    warn = L(lang, "\n\n⚠️ Часть выбранного времени уже занята и не была отправлена.",
+             "\n\n⚠️ Some of the selected times were already taken and were not sent.") if invalid else ""
+    await cb.message.edit_text(L(lang,
+                                 f"✅ Запрос отправлен!\n\n📋 Занятия ({len(lines)}):\n" + "\n".join(lines) + warn +
+                                 "\n\nОжидайте подтверждения от преподавателя.",
+                                 f"✅ Request sent!\n\n📋 Lessons ({len(lines)}):\n" + "\n".join(lines) + warn +
+                                 "\n\nPlease wait for the teacher's confirmation."))
+    if lines:
+        tutor_lines = "\n".join(f"  📅 {date_label(date.fromisoformat(s['date']))} ⏰ {s['time']}" for s in valid
+                                if s not in invalid)
+        await notify_tutor(f"📬 <b>Запрос на занятия ({len(lines)})</b>\n\n"
+                           f"👤 {user_link(cb.from_user.id, student_name, cb.from_user.username)}\n{tutor_lines}",
+                           reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
     await cb.answer()
+
 
 @dp.callback_query(F.data == "book_cancel")
 async def book_cancel(cb: CallbackQuery, state: FSMContext):
     await state.clear()
-    lang = get_lang(cb.from_user)
-    student = db.get_student_by_telegram(cb.from_user.id)
-    if student:
-        lang = student.get("telegram_lang", lang)
-        await cb.message.edit_text("Отменено." if lang=="ru" else "Cancelled.")
-    else:
-        await cb.message.edit_text("Отменено." if lang=="ru" else "Cancelled.")
+    lang = _cb_lang(cb)
+    await cb.message.edit_text(L(lang, "Отменено.", "Cancelled."))
     await cb.answer()
+
 
 @dp.callback_query(F.data == "book_no_slots_request")
 async def book_no_slots_request(cb: CallbackQuery, state: FSMContext):
-    lang = get_lang(cb.from_user)
+    await state.clear()
     student = db.get_student_by_telegram(cb.from_user.id)
-    if student:
-        await start_apply_flow(cb, state, lang)
+    lang = user_lang(cb.from_user, student)
+    name = student["name"] if student else cb.from_user.full_name
+    await notify_tutor(f"📩 <b>Ученик хочет записаться, но свободных окон нет</b>\n\n"
+                       f"👤 {user_link(cb.from_user.id, name, cb.from_user.username)}\n\n"
+                       f"Откройте окна в веб-панели (Расписание) или напишите ученику.")
+    await cb.message.edit_text(L(lang, "📩 Запрос отправлен преподавателю. Он свяжется с вами, чтобы подобрать время.",
+                                 "📩 Request sent. The teacher will contact you to find a time."))
     await cb.answer()
 
-# ── Утверждение занятия преподавателем (ОДНО нажатие) ────────────────────────
+# ── Подтверждение / отклонение запроса на занятие преподавателем ─────────────
+
+
+async def mark_request_done(cb: CallbackQuery, req_id: str, line: str) -> None:
+    """Убирает из сообщения только строку с кнопками этого запроса (остальные остаются)."""
+    old = cb.message.reply_markup.inline_keyboard if cb.message.reply_markup else []
+    rows = [row for row in old if not any(req_id in (b.callback_data or "") for b in row)]
+    text = (cb.message.html_text or "") + "\n" + line
+    try:
+        await cb.message.edit_text(text, parse_mode="HTML",
+                                   reply_markup=InlineKeyboardMarkup(inline_keyboard=rows) if rows else None)
+    except Exception as e:
+        log.warning("edit tutor message failed: %s", e)
+
+
+def _lesson_request_fields(app: dict) -> tuple[str | None, str | None, str | None]:
+    """(student_id, 'YYYY-MM-DD', 'HH:MM') — поддерживает и старый формат заявок."""
+    student_id = app.get("student_id") or (app.get("message") if logic.is_lesson_request(app) else None)
+    parts = (app.get("preferred_time") or "").split()
+    ld = app.get("session_date") or (parts[0] if parts else None)
+    lt = logic.normalize_time(app.get("session_time") or (parts[1] if len(parts) > 1 else app.get("frequency")))
+    return student_id, ld, lt
+
+
+def _fallback_confirm(app: dict, student_id: str, ld: str, lt: str, session_id: str, duration: int) -> dict:
+    """Если RPC-функции нет в базе (schema.sql не запущен) — та же проверка в Python."""
+    st = logic.time_to_min(lt)
+    for s in db.get_sessions_for_date(date.fromisoformat(ld)):
+        other = logic.normalize_time(s.get("time"))
+        if other and logic.overlaps(st, st + duration, logic.time_to_min(other), logic.time_to_min(other) + duration):
+            return {"ok": False, "reason": "time_conflict"}
+    db.add_session({"id": session_id, "student_id": student_id, "date": ld, "time": lt})
+    db.update_application(app["id"], "approved")
+    return {"ok": True}
+
 
 @dp.callback_query(F.data.startswith("apl_"))
 async def approve_lesson_request(cb: CallbackQuery):
-    if cb.from_user.id != TUTOR_ID:
-        await cb.answer("Нет доступа", show_alert=True); return
-
+    if not is_tutor(cb.from_user.id):
+        await cb.answer("Нет доступа", show_alert=True)
+        return
     req_id = cb.data.replace("apl_", "")
-    log.info(f"approve_lesson: req_id={req_id}")
-
     app = db.get_application(req_id)
-
-    # Fallback: последняя новая lesson_request заявка
     if not app:
-        all_apps = db.get_new_applications()
-        lesson_apps = [a for a in all_apps if str(a.get("message","")).count("-") == 4]
-        if lesson_apps:
-            app = sorted(lesson_apps, key=lambda a: a.get("created_at",""))[-1]
-            log.info(f"approve_lesson: fallback app={app['id']}")
-        else:
-            await cb.answer("Заявка не найдена", show_alert=True); return
+        await cb.answer("Заявка не найдена", show_alert=True)
+        return
+    if app.get("status") != "new":
+        await mark_request_done(cb, req_id, f"ℹ️ {h(app['name'])}: запрос уже обработан ({app.get('status')}).")
+        await cb.answer()
+        return
 
-    # Защита от повторного подтверждения
-    if app.get("status") in ("approved", "rejected", "cancelled"):
-        status_text = {
-            "approved":  "Это занятие уже подтверждено ✅",
-            "rejected":  "Заявка уже была отклонена.",
-            "cancelled": "Заявка была отменена.",
-        }.get(app["status"], "Заявка уже обработана.")
-        await cb.message.edit_text(status_text)
-        await cb.answer(); return
-
-    # Парсим данные
-    student_id    = app.get("message", "")
-    preferred     = app.get("preferred_time", "")
-    lang          = app.get("lang", "ru")
-    student_tg_id = app["telegram_id"]
-
-    parts = preferred.strip().split()
-    lesson_date_str = parts[0] if parts else ""
-    lesson_time     = parts[1] if len(parts) > 1 else app.get("frequency", "")
-
-    # Форматируем дату
-    days_ru = ["Пн","Вт","Ср","Чт","Пт","Сб","Вс"]
+    student_id, ld, lt = _lesson_request_fields(app)
     try:
-        ld = date.fromisoformat(lesson_date_str)
-        dow = days_ru[ld.weekday()]
-        date_fmt = f"{dow}, {fmt_date(ld)}"
+        lesson_date = date.fromisoformat(ld)
     except Exception:
-        date_fmt = lesson_date_str
-        ld = None
+        lesson_date = None
+    if not (student_id and lesson_date and lt):
+        await cb.answer("В заявке нет корректной даты/времени", show_alert=True)
+        return
 
-    # Атомарное подтверждение через RPC
+    duration = logic.lesson_duration_min(db.get_tutor_store())
     session_id = str(uuid.uuid4())
-    result = db.confirm_lesson_atomic(
-        app_id=app["id"],
-        student_id=student_id,
-        lesson_date=lesson_date_str,
-        lesson_time=lesson_time,
-        session_id=session_id,
-    )
+    try:
+        try:
+            result = db.confirm_lesson_atomic(app["id"], student_id, ld, lt, session_id, duration)
+        except RpcMissing:
+            log.warning("RPC confirm_lesson не найдена — запустите schema.sql. Использую запасной вариант.")
+            result = _fallback_confirm(app, student_id, ld, lt, session_id, duration)
+    except Exception as e:
+        log.error("approve_lesson error: %s", e)
+        await cb.answer(f"Ошибка при создании занятия: {e}"[:190], show_alert=True)
+        return
 
     if not result.get("ok"):
         reason = result.get("reason", "unknown")
-        log.warning(f"approve_lesson failed: {reason}")
         if reason == "already_processed":
-            await cb.message.edit_text("Это занятие уже было подтверждено ✅")
+            await mark_request_done(cb, req_id, f"ℹ️ {h(app['name'])}: запрос уже обработан.")
+            await cb.answer()
         elif reason == "time_conflict":
-            await cb.answer(f"Время {lesson_time} уже занято другим учеником!", show_alert=True)
+            await cb.answer(f"{lt} {fmt_date(lesson_date)} уже занято другим занятием!", show_alert=True)
         else:
-            # Fallback: пробуем без RPC (если функция ещё не создана в Supabase)
-            log.info(f"approve_lesson: RPC failed ({reason}), using fallback")
-            try:
-                db.add_session_direct({
-                    "id": session_id, "student_id": student_id,
-                    "date": lesson_date_str, "time": lesson_time,
-                    "held": False, "paid": False, "status": "scheduled",
-                })
-                db.update_application(app["id"], "approved")
-                log.info(f"approve_lesson: fallback OK")
-            except Exception as e:
-                log.error(f"approve_lesson fallback error: {e}")
-                await cb.answer("Ошибка при создании занятия", show_alert=True); return
-        if reason not in ("time_conflict",):
-            pass
-        else:
-            await cb.answer(); return
+            await cb.answer(f"Не удалось подтвердить: {reason}"[:190], show_alert=True)
+        return
 
-    log.info(f"approve_lesson: confirmed session={session_id}")
+    await mark_request_done(cb, req_id, f"✅ Подтверждено: {h(app['name'])} — {date_label(lesson_date)} {lt}")
+    lang = app.get("lang", "ru")
+    await safe_send(app["telegram_id"], t(lang, "lesson_confirmed", date=date_label(lesson_date, lang), time=lt))
+    await cb.answer("Подтверждено ✅")
 
-    # Обновляем сообщение преподавателю
-    await cb.message.edit_text(
-        f"✅ <b>Занятие подтверждено!</b>\n\n"
-        f"👤 {app['name']}\n"
-        f"📅 {date_fmt}\n"
-        f"⏰ {lesson_time}",
-        parse_mode="HTML"
-    )
-
-    # Уведомляем ученика
-    try:
-        await bot.send_message(student_tg_id,
-            t(lang, "lesson_confirmed", date=date_fmt, time=lesson_time))
-    except Exception as e:
-        log.warning(f"Could not notify student: {e}")
-
-    await cb.answer()
 
 @dp.callback_query(F.data.startswith("rjl_"))
 async def reject_lesson_request(cb: CallbackQuery):
-    if cb.from_user.id != TUTOR_ID:
-        await cb.answer("Нет доступа", show_alert=True); return
-
+    if not is_tutor(cb.from_user.id):
+        await cb.answer("Нет доступа", show_alert=True)
+        return
     req_id = cb.data.replace("rjl_", "")
     app = db.get_application(req_id)
     if not app:
-        await cb.answer("Заявка не найдена", show_alert=True); return
-
+        await cb.answer("Заявка не найдена", show_alert=True)
+        return
+    if app.get("status") != "new":
+        await mark_request_done(cb, req_id, f"ℹ️ {h(app['name'])}: запрос уже обработан ({app.get('status')}).")
+        await cb.answer()
+        return
     db.update_application(app["id"], "rejected")
-    student_tg_id = app["telegram_id"]
+    _, ld, lt = _lesson_request_fields(app)
+    await mark_request_done(cb, req_id, f"❌ Отклонено: {h(app['name'])} — {h(ld or '')} {h(lt or '')}")
     lang = app.get("lang", "ru")
-
-    await cb.message.edit_text("❌ Запрос на занятие отклонён.")
-
-    text = ("😔 К сожалению, преподаватель не может провести занятие в указанное время.\n\nПопробуйте выбрать другое время."
-            if lang=="ru" else
-            "😔 Unfortunately, the teacher is not available at the requested time.\n\nPlease try a different time.")
-    try:
-        await bot.send_message(student_tg_id, text)
-    except Exception as e:
-        log.warning(f"Could not notify student: {e}")
+    when = f" ({date_label(date.fromisoformat(ld), lang)} {lt})" if ld and lt else ""
+    await safe_send(app["telegram_id"], L(lang,
+        f"😔 К сожалению, преподаватель не может провести занятие в это время{when}.\n\nПопробуйте выбрать другое время.",
+        f"😔 Unfortunately, the teacher is not available at the requested time{when}.\n\nPlease try a different time."))
     await cb.answer()
 
-# ── /schedule — расписание ученика ────────────────────────────────────────────
+# ── Занятия и баланс ученика ──────────────────────────────────────────────────
 
-@dp.message(F.text.in_({"📅 Моё следующее занятие", "📅 My next lesson"}))
+
+@dp.message(F.text.in_(BTN["next_lesson"]))
 @dp.message(Command("schedule"))
 async def cmd_schedule(msg: Message):
     student = db.get_student_by_telegram(msg.from_user.id)
+    lang = user_lang(msg.from_user, student)
     if not student:
-        await msg.answer("Вы ещё не зарегистрированы. Подайте заявку." ); return
-    lang = student.get("telegram_lang", "ru")
-    sessions = db.get_sessions_for_student(student["id"])
-    today_str = today_seoul().isoformat()
-    upcoming = sorted([s for s in sessions if s["date"] >= today_str and not s["held"]], key=lambda s: s["date"])
-
-    sched = db.get_student_schedule(student["id"])
+        await msg.answer(L(lang, "Вы ещё не зарегистрированы. Оставьте заявку на пробное занятие 🌱",
+                           "You are not registered yet. Please apply for a trial lesson 🌱"))
+        return
+    days = DAYS_RU if lang == "ru" else DAYS_EN
     lines = []
+    sched = db.get_student_schedule(student["id"])
     if sched:
-        lines.append("📅 <b>Ваше расписание:</b>\n" if lang=="ru" else "📅 <b>Your schedule:</b>\n")
-        for row in sched:
-            lines.append(f"  {DAYS_RU[row['dow']]} — {row['time']}")
+        lines.append(L(lang, "📅 <b>Ваше расписание:</b>", "📅 <b>Your schedule:</b>"))
+        lines += [f"  {days[int(r['dow'])]} — {h(str(r['time']))}" for r in sched]
         lines.append("")
-
+    upcoming = db.get_upcoming_sessions_for_student(student["id"])
     if upcoming:
-        lines.append("<b>Ближайшие занятия:</b>" if lang=="ru" else "<b>Upcoming lessons:</b>")
+        lines.append(L(lang, "<b>Ближайшие занятия:</b>", "<b>Upcoming lessons:</b>"))
         for s in upcoming[:5]:
-            d = date.fromisoformat(s["date"])
-            dow = DAYS_RU[d.weekday()]
-            time_str = f" в {s['time']}" if s.get("time") else ""
-            lines.append(f"• {dow} {fmt_date(d)}{time_str}")
+            tm = f" {L(lang, 'в', 'at')} {s['time']}" if s.get("time") else ""
+            lines.append(f"• {date_label(to_date(s['date']), lang)}{tm}")
     else:
-        lines.append("📅 Ближайших занятий нет." if lang=="ru" else "📅 No upcoming lessons.")
+        lines.append(L(lang, "📅 Ближайших занятий нет.", "📅 No upcoming lessons."))
+    await msg.answer("\n".join(lines), parse_mode="HTML",
+                     reply_markup=student_kb(lang, has_upcoming=bool(upcoming)))
 
-    await msg.answer("\n".join(lines) if lines else "Нет данных", parse_mode="HTML")
 
-# ── /payment ──────────────────────────────────────────────────────────────────
-
-@dp.message(F.text.in_({"💳 Оплата", "💳 Payment"}))
+@dp.message(F.text.in_(BTN["balance"]))
 @dp.message(Command("payment"))
 async def cmd_payment(msg: Message):
     student = db.get_student_by_telegram(msg.from_user.id)
+    lang = user_lang(msg.from_user, student)
     if not student:
-        await msg.answer("Вы ещё не зарегистрированы."); return
-    lang = student.get("telegram_lang", "ru")
-    debt = db.get_student_debt(student["id"])
+        await msg.answer(L(lang, "Вы ещё не зарегистрированы.", "You are not registered yet."))
+        return
+    debt = db.get_student_debt(student)
     if debt == 0:
-        await msg.answer("✅ Оплата в порядке!" if lang=="ru" else "✅ All paid!")
-    else:
-        fmt = f"{debt:,}".replace(",", " ")
-        text = (
-            f"💳 Задолженность: <b>{fmt} ₩</b>\n\nПожалуйста, оплатите при возможности.\n\nРеквизиты: Shinhan Bank 110-458-318987"
-            if lang=="ru" else
-            f"💳 Balance: <b>{fmt} ₩</b>\n\nPlease pay when you can.\n\nShinhan Bank 110-458-318987"
-        )
-        await msg.answer(text, parse_mode="HTML")
+        await msg.answer(L(lang, "✅ Оплата в порядке, задолженности нет!", "✅ All paid, no outstanding balance!"))
+        return
+    await msg.answer(L(lang,
+                       f"💳 Задолженность: <b>{fmt_krw(debt)}</b>\n\nПожалуйста, оплатите при возможности.\n\n🏦 {PAYMENT_DETAILS}",
+                       f"💳 Outstanding balance: <b>{fmt_krw(debt)}</b>\n\nPlease pay when you can.\n\n🏦 {PAYMENT_DETAILS}"),
+                     parse_mode="HTML")
 
-# ── Привязка существующего ученика ────────────────────────────────────────────
+# ── Привязка существующего ученика (с подтверждением преподавателя) ──────────
+
 
 @dp.message(Command("link"))
 async def cmd_link(msg: Message):
-    student = db.get_student_by_telegram(msg.from_user.id)
-    if student:
-        lang = student.get("telegram_lang", "ru")
-        await msg.answer(f"Вы уже привязаны как {student['name']} ✅" if lang=="ru"
-                         else f"You are already linked as {student['name']} ✅")
-        return
-    parts = msg.text.strip().split(maxsplit=1)
-    if len(parts) < 2:
-        await msg.answer("Напишите команду с вашим именем:\n<code>/link Екатерина</code>", parse_mode="HTML")
-        return
-    search = parts[1].strip().lower()
-    all_students = db.get_all_students()
-    found = [s for s in all_students if search in s["name"].lower()]
-    if not found:
-        await msg.answer(f"Ученик с именем <b>{parts[1]}</b> не найден.\n\nПроверьте написание или подайте заявку: /apply",
-                         parse_mode="HTML"); return
-    if len(found) > 1:
-        names = "\n".join(f"• {s['name']}" for s in found)
-        await msg.answer(f"Найдено несколько:\n{names}\n\nУточните полное имя.", parse_mode="HTML"); return
-    student = found[0]
-    db.update_student(student["id"], {"telegram_id": msg.from_user.id, "telegram_lang": "ru",
-                                       "username": msg.from_user.username or ""})
-    await msg.answer(f"✅ Готово! Вы привязаны как <b>{student['name']}</b>\n\n/schedule — занятия\n/payment — оплата",
-                     parse_mode="HTML", reply_markup=student_kb("ru"))
-    await bot.send_message(TUTOR_ID,
-        f"🔗 <b>Ученик привязал аккаунт</b>\n\n👤 {student['name']}\n✉️ {'@'+msg.from_user.username if msg.from_user.username else 'без username'}",
-        parse_mode="HTML")
-
-# ── Отзыв заявки учеником ─────────────────────────────────────────────────────
-
-@dp.message(F.text.in_({"🚫 Отозвать заявку", "🚫 Cancel application"}))
-async def cancel_own_application(msg: Message):
     lang = get_lang(msg.from_user)
     student = db.get_student_by_telegram(msg.from_user.id)
     if student:
-        await msg.answer("Вы уже наш ученик." if lang=="ru" else "You are already our student."); return
+        await msg.answer(L(lang, f"Вы уже привязаны как {student['name']} ✅",
+                           f"You are already linked as {student['name']} ✅"))
+        return
+    parts = (msg.text or "").strip().split(maxsplit=1)
+    if len(parts) < 2:
+        await msg.answer(L(lang, "Напишите команду с вашим именем, как его записал преподаватель:\n<code>/link Екатерина</code>",
+                           "Send the command with your name as the teacher wrote it:\n<code>/link Kate</code>"),
+                         parse_mode="HTML")
+        return
+    search = parts[1].strip().lower()
+    found = [s for s in db.get_all_students() if search in s["name"].lower() and not s.get("telegram_id")]
+    if not found:
+        await msg.answer(L(lang, f"Ученик «{h(parts[1])}» не найден (или уже привязан).\n\nПроверьте написание или оставьте заявку: /apply",
+                           f"Student «{h(parts[1])}» not found (or already linked).\n\nCheck the spelling or apply: /apply"),
+                         parse_mode="HTML")
+        return
+    if len(found) > 1:
+        names = "\n".join(f"• {h(s['name'])}" for s in found)
+        await msg.answer(L(lang, f"Найдено несколько:\n{names}\n\nУточните полное имя.",
+                           f"Several matches:\n{names}\n\nPlease use your full name."), parse_mode="HTML")
+        return
+    student = found[0]
+    kb = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="✅ Привязать", callback_data=f"lnkok_{student['id']}_{msg.from_user.id}"),
+        InlineKeyboardButton(text="❌ Нет", callback_data=f"lnkno_{msg.from_user.id}"),
+    ]])
+    await notify_tutor(f"🔗 <b>Запрос на привязку аккаунта</b>\n\n"
+                       f"Пользователь {user_link(msg.from_user.id, msg.from_user.full_name, msg.from_user.username)}\n"
+                       f"хочет привязаться как ученик <b>{h(student['name'])}</b>.", reply_markup=kb)
+    await msg.answer(L(lang, "📩 Запрос отправлен преподавателю. После подтверждения вы получите сообщение.",
+                       "📩 Request sent to the teacher. You will get a message once it is confirmed."))
+
+
+@dp.callback_query(F.data.startswith("lnkok_"))
+async def link_approve(cb: CallbackQuery):
+    if not is_tutor(cb.from_user.id):
+        await cb.answer("Нет доступа", show_alert=True)
+        return
+    _, student_id, tg_id = cb.data.split("_", 2)
+    student = db.get_student(student_id)
+    if not student:
+        await cb.answer("Ученик не найден", show_alert=True)
+        return
+    if student.get("telegram_id"):
+        await cb.message.edit_text(f"ℹ️ {h(student['name'])} уже привязан(а) к Telegram.", parse_mode="HTML")
+        await cb.answer()
+        return
+    try:
+        db.update_student(student_id, {"telegram_id": int(tg_id)})
+    except Exception as e:
+        await cb.answer(f"Ошибка: {e}"[:190], show_alert=True)
+        return
+    await cb.message.edit_text(f"✅ {h(student['name'])} привязан(а) к Telegram.", parse_mode="HTML")
+    lang = student.get("telegram_lang") or "ru"
+    upcoming = db.get_upcoming_sessions_for_student(student_id)
+    await safe_send(int(tg_id), L(lang, f"✅ Готово! Вы привязаны как {student['name']}.",
+                                  f"✅ Done! You are linked as {student['name']}."),
+                    reply_markup=student_kb(lang, has_upcoming=bool(upcoming)))
+    await cb.answer()
+
+
+@dp.callback_query(F.data.startswith("lnkno_"))
+async def link_reject(cb: CallbackQuery):
+    if not is_tutor(cb.from_user.id):
+        await cb.answer("Нет доступа", show_alert=True)
+        return
+    tg_id = int(cb.data.split("_", 1)[1])
+    await cb.message.edit_text("❌ Привязка отклонена.")
+    await safe_send(tg_id, "😔 Преподаватель не подтвердил привязку. / The teacher did not confirm the link.")
+    await cb.answer()
+
+# ── Отзыв заявки учеником ─────────────────────────────────────────────────────
+
+
+@dp.message(F.text.in_(BTN["cancel_app"]))
+async def cancel_own_application(msg: Message):
+    lang = get_lang(msg.from_user)
+    if db.get_student_by_telegram(msg.from_user.id):
+        await msg.answer(L(lang, "Вы уже наш ученик 🙂", "You are already our student 🙂"))
+        return
     pending = db.get_pending_application(msg.from_user.id)
     if not pending:
-        await msg.answer("У вас нет активных заявок." if lang=="ru" else "No active applications."); return
+        await msg.answer(L(lang, "У вас нет активных заявок.", "No active applications."), reply_markup=new_user_kb(lang))
+        return
+    lang = pending.get("lang") or lang
     db.update_application(pending["id"], "cancelled")
-    await msg.answer(
-        "🚫 Заявка отозвана.\n\nВы можете подать новую заявку в любое время." if lang=="ru"
-        else "🚫 Application cancelled.\n\nYou can apply again at any time.",
-        reply_markup=new_user_kb(lang)
-    )
-    await bot.send_message(TUTOR_ID, f"🚫 <b>Ученик отозвал заявку</b>\n\n👤 {pending['name']}", parse_mode="HTML")
+    await msg.answer(L(lang, "🚫 Заявка отозвана.\n\nВы можете подать новую заявку в любое время.",
+                       "🚫 Application cancelled.\n\nYou can apply again at any time."), reply_markup=new_user_kb(lang))
+    await notify_tutor(f"🚫 <b>Ученик отозвал заявку</b>\n\n👤 {h(pending['name'])}")
 
-# ── Панель преподавателя ──────────────────────────────────────────────────────
+# ── Панель преподавателя: расписание ──────────────────────────────────────────
+
 
 @dp.message(Command("schedule_set"))
 @dp.message(F.text == "📅 Расписание")
 async def cmd_schedule_menu(msg: Message, state: FSMContext):
-    if msg.from_user.id != TUTOR_ID: return
+    if not is_tutor(msg.from_user.id):
+        return
+    await state.clear()
     kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="🗓 Моё расписание на эту неделю", callback_data="smenu_week")],
-        [InlineKeyboardButton(text="📋 Список учеников с расписанием", callback_data="smenu_list")],
-        [InlineKeyboardButton(text="✏️ Редактировать расписание ученика", callback_data="smenu_edit")],
+        [InlineKeyboardButton(text="🗓 Занятия на эту неделю", callback_data="smenu_week_0")],
+        [InlineKeyboardButton(text="🗓 Занятия на следующую неделю", callback_data="smenu_week_1")],
+        [InlineKeyboardButton(text="📋 Постоянное расписание учеников", callback_data="smenu_list")],
+        [InlineKeyboardButton(text="✏️ Изменить расписание ученика", callback_data="smenu_edit")],
         [InlineKeyboardButton(text="➕ Утвердить расписание новому ученику", callback_data="smenu_new")],
     ])
     await msg.answer("📅 <b>Расписание</b>", parse_mode="HTML", reply_markup=kb)
 
-@dp.callback_query(F.data == "smenu_week")
+
+@dp.callback_query(F.data.startswith("smenu_week_"))
 async def smenu_week(cb: CallbackQuery):
+    if not is_tutor(cb.from_user.id):
+        return await cb.answer()
     today = today_seoul()
-    monday = today - timedelta(days=today.weekday())
-    students = db.get_all_students()
-    student_map = {s["id"]: s["name"] for s in students}
-    week_data = {}
+    monday = today - timedelta(days=today.weekday()) + timedelta(weeks=int(cb.data.rsplit("_", 1)[1]))
+    sunday = monday + timedelta(days=6)
+    names = {s["id"]: s["name"] for s in db.get_all_students()}
+    sessions = db.get_sessions_between(monday, sunday)
+    if not sessions:
+        await cb.message.edit_text(f"📅 {monday.strftime('%d.%m')}–{sunday.strftime('%d.%m')}: занятий не запланировано.")
+        return await cb.answer()
+    lines = [f"📅 <b>Занятия {monday.strftime('%d.%m')}–{sunday.strftime('%d.%m')}</b>\n"]
     for i in range(7):
         day = monday + timedelta(days=i)
-        try:
-            sessions = db.get_sessions_for_date(day.isoformat())
-            if sessions:
-                week_data[day] = sessions
-        except Exception:
-            pass
-    if not week_data:
-        await cb.message.edit_text("📅 На эту неделю занятий не запланировано.")
-        await cb.answer(); return
-    lines = [f"📅 <b>Расписание {monday.strftime('%d.%m')}–{(monday+timedelta(days=6)).strftime('%d.%m')}</b>\n"]
-    for i in range(7):
-        day = monday + timedelta(days=i)
-        if day not in week_data: continue
-        mark = "🔵 " if day == today else ""
-        lines.append(f"{mark}<b>{DAYS_RU[i]}, {fmt_date(day)}</b>")
-        for s in sorted(week_data[day], key=lambda x: x.get("time","") or ""):
-            name = student_map.get(s["student_id"], "?")
-            time_str = f" {s['time']}" if s.get("time") else ""
-            held = " ✓" if s.get("held") else ""
-            lines.append(f"  👤 {name}{time_str}{held}")
+        day_s = sorted((s for s in sessions if str(s["date"])[:10] == day.isoformat()), key=lambda x: x.get("time") or "")
+        if not day_s:
+            continue
+        lines.append(f"{'🔵 ' if day == today else ''}<b>{date_label(day)}</b>")
+        for s in day_s:
+            lines.append(f"  👤 {h(names.get(s['student_id'], '?'))} {s.get('time') or ''}{' ✓' if s.get('held') else ''}")
         lines.append("")
     await cb.message.edit_text("\n".join(lines), parse_mode="HTML")
     await cb.answer()
+
 
 @dp.callback_query(F.data == "smenu_list")
 async def smenu_list(cb: CallbackQuery):
+    if not is_tutor(cb.from_user.id):
+        return await cb.answer()
     students = db.get_all_students()
     if not students:
-        await cb.answer("Учеников нет", show_alert=True); return
-    lines = ["👥 <b>Расписание учеников:</b>\n"]
+        return await cb.answer("Учеников нет", show_alert=True)
+    schedules: dict[str, list] = {}
+    for r in db.get_all_schedules():
+        schedules.setdefault(r["student_id"], []).append(r)
+    lines = ["👥 <b>Постоянное расписание:</b>\n"]
     for s in students:
-        sched = db.get_student_schedule(s["id"])
-        if sched:
-            sched_str = ", ".join(f"{DAYS_RU[r['dow']]} {r['time']}" for r in sched)
-            lines.append(f"👤 <b>{s['name']}</b>\n   📅 {sched_str}")
-        else:
-            lines.append(f"👤 <b>{s['name']}</b>\n   — не задано")
-        lines.append("")
+        sched = sorted(schedules.get(s["id"], []), key=lambda r: int(r["dow"]))
+        sched_str = ", ".join(f"{DAYS_RU[int(r['dow'])]} {r['time']}" for r in sched) if sched else "— не задано"
+        lines.append(f"👤 <b>{h(s['name'])}</b>\n   📅 {h(sched_str)}\n")
     await cb.message.edit_text("\n".join(lines), parse_mode="HTML")
     await cb.answer()
 
+
 @dp.callback_query(F.data == "smenu_edit")
-async def smenu_edit(cb: CallbackQuery, state: FSMContext):
+async def smenu_edit(cb: CallbackQuery):
+    if not is_tutor(cb.from_user.id):
+        return await cb.answer()
     students = db.get_all_students()
     if not students:
-        await cb.answer("Учеников нет", show_alert=True); return
-    buttons = [[InlineKeyboardButton(text=f"👤 {s['name']}", callback_data=f"sedit_{s['id']}")]
-               for s in students]
+        return await cb.answer("Учеников нет", show_alert=True)
+    buttons = [[InlineKeyboardButton(text=f"👤 {s['name']}", callback_data=f"sedit_{s['id']}")] for s in students]
     buttons.append([InlineKeyboardButton(text="❌ Отмена", callback_data="sedit_cancel")])
     await cb.message.edit_text("✏️ <b>Выбери ученика:</b>", parse_mode="HTML",
                                reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
     await cb.answer()
 
+
 @dp.callback_query(F.data == "smenu_new")
-async def smenu_new(cb: CallbackQuery, state: FSMContext):
-    await cb.message.delete()
-    apps = db.get_new_applications()
-    # Только заявки новых учеников (не lesson_request)
-    new_student_apps = [a for a in apps if not str(a.get("message","")).count("-") == 4]
-    if not new_student_apps:
-        await cb.message.answer("📭 Нет новых заявок от новых учеников.\n\nДля утверждения: /schedule_set")
-        await cb.answer(); return
-    buttons = []
-    for app in new_student_apps:
-        freq = {"2x":"2×/нед","3x":"3×/нед"}.get(app.get("frequency",""),"")
-        buttons.append([InlineKeyboardButton(
-            text=f"✅ {app['name']} ({freq})", callback_data=f"pickapp_{app['id']}")])
-    await cb.message.answer("📋 <b>Новые ученики:</b>", parse_mode="HTML",
-                             reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
-    await state.set_state(ScheduleSetup.select_app)
+async def smenu_new(cb: CallbackQuery):
+    if not is_tutor(cb.from_user.id):
+        return await cb.answer()
+    apps = [a for a in db.get_new_applications() if not logic.is_lesson_request(a)]
+    if not apps:
+        await cb.message.edit_text("📭 Нет новых заявок от новых учеников.")
+        return await cb.answer()
+    freq = {"2x": "2×/нед", "3x": "3×/нед"}
+    buttons = [[InlineKeyboardButton(text=f"✅ {a['name']} ({freq.get(a.get('frequency') or '', '?')})",
+                                     callback_data=f"pickapp_{a['id']}")] for a in apps]
+    await cb.message.edit_text("📋 <b>Новые ученики:</b>", parse_mode="HTML",
+                               reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
     await cb.answer()
 
+
 @dp.callback_query(F.data == "sedit_cancel")
-async def sedit_cancel(cb: CallbackQuery):
-    await cb.message.edit_text("Отменено."); await cb.answer()
+async def sedit_cancel(cb: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await cb.message.edit_text("Отменено.")
+    await cb.answer()
+
 
 @dp.callback_query(F.data.startswith("sedit_"))
 async def sedit_student(cb: CallbackQuery, state: FSMContext):
-    if cb.data == "sedit_cancel": return
-    student_id = cb.data.replace("sedit_", "")
-    all_students = db.get_all_students()
-    student = next((s for s in all_students if s["id"] == student_id), None)
+    if not is_tutor(cb.from_user.id):
+        return await cb.answer()
+    student = db.get_student(cb.data.replace("sedit_", ""))
     if not student:
-        await cb.answer("Ученик не найден", show_alert=True); return
-    sched = db.get_student_schedule(student_id)
-    current = "\n".join(f"  {DAYS_RU[r['dow']]} — {r['time']}" for r in sched) if sched else "  — не задано"
-    await state.update_data(edit_student_id=student_id, app={"name": student["name"],
-                             "level": student.get("level",""), "telegram_id": student.get("telegram_id"),
-                             "message":""}, app_id=None, selected_days=[], frequency=student.get("frequency","2x"))
+        return await cb.answer("Ученик не найден", show_alert=True)
+    sched = db.get_student_schedule(student["id"])
+    current = "\n".join(f"  {DAYS_RU[int(r['dow'])]} — {r['time']}" for r in sched) if sched else "  — не задано"
+    await state.clear()
+    await state.update_data(edit_student_id=student["id"], app={"name": student["name"]}, app_id=None,
+                            selected_days=[int(r["dow"]) for r in sched], frequency=student.get("frequency", "2x"))
     await cb.message.edit_text(
-        f"✏️ <b>{student['name']}</b>\n\nТекущее расписание:\n{current}\n\nВыбери новые <b>дни недели</b>:",
-        parse_mode="HTML", reply_markup=days_kb([]))
+        f"✏️ <b>{h(student['name'])}</b>\n\nТекущее расписание:\n{h(current)}\n\nВыбери <b>дни недели</b>:",
+        parse_mode="HTML", reply_markup=days_kb([int(r["dow"]) for r in sched]))
     await state.set_state(ScheduleSetup.days)
     await cb.answer()
 
-# ── ScheduleSetup FSM ─────────────────────────────────────────────────────────
+# ── Утверждение нового ученика: частота → дни → время → бесплатные → оплата ──
 
-@dp.callback_query(ScheduleSetup.select_app, F.data.startswith("pickapp_"))
+
+@dp.callback_query(F.data.startswith("pickapp_"))
 async def pick_application(cb: CallbackQuery, state: FSMContext):
-    app_id = cb.data.replace("pickapp_", "")
-    app = db.get_application(app_id)
+    if not is_tutor(cb.from_user.id):
+        return await cb.answer("Нет доступа", show_alert=True)
+    app = db.get_application(cb.data.replace("pickapp_", ""))
     if not app:
-        await cb.answer("Заявка не найдена", show_alert=True); return
-    await state.update_data(app_id=app_id, app=app, selected_days=[])
-    freq = {"2x":"2 раза/нед","3x":"3 раза/нед"}.get(app.get("frequency",""),"")
-    await cb.message.edit_text(
-        f"👤 <b>{app['name']}</b>\n📊 {app.get('level','—')} · {freq}\n⏰ {app.get('preferred_time','—')}\n\n<b>Частота занятий:</b>",
+        return await cb.answer("Заявка не найдена", show_alert=True)
+    if app.get("status") != "new":
+        return await cb.answer(f"Заявка уже обработана ({app.get('status')})", show_alert=True)
+    await state.clear()
+    await state.update_data(app_id=app["id"], app=app, selected_days=[], edit_student_id=None)
+    freq = {"2x": "2 раза/нед", "3x": "3 раза/нед"}.get(app.get("frequency") or "", "—")
+    await cb.message.answer(
+        f"👤 <b>{h(app['name'])}</b>\n📊 {h(app.get('level') or '—')} · {freq}\n⏰ {h(app.get('preferred_time') or '—')}\n\n"
+        f"<b>Частота занятий:</b>",
         parse_mode="HTML",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
             InlineKeyboardButton(text="2 раза в неделю", callback_data="tfreq_2x"),
@@ -1273,93 +1330,113 @@ async def pick_application(cb: CallbackQuery, state: FSMContext):
     await state.set_state(ScheduleSetup.frequency)
     await cb.answer()
 
+
 @dp.callback_query(ScheduleSetup.frequency, F.data.startswith("tfreq_"))
 async def confirm_freq(cb: CallbackQuery, state: FSMContext):
-    await state.update_data(frequency=cb.data.replace("tfreq_",""), selected_days=[])
+    await state.update_data(frequency=cb.data.replace("tfreq_", ""), selected_days=[])
     await cb.message.edit_text("📆 <b>Выбери дни недели:</b>", parse_mode="HTML", reply_markup=days_kb([]))
     await state.set_state(ScheduleSetup.days)
     await cb.answer()
 
+
 @dp.callback_query(ScheduleSetup.days, F.data.startswith("tday_"))
 async def toggle_day(cb: CallbackQuery, state: FSMContext):
-    idx = int(cb.data.replace("tday_",""))
-    data = await state.get_data()
-    selected = data.get("selected_days",[])
-    if idx in selected: selected.remove(idx)
-    else: selected.append(idx)
+    idx = int(cb.data.replace("tday_", ""))
+    selected = (await state.get_data()).get("selected_days", [])
+    selected.remove(idx) if idx in selected else selected.append(idx)
     await state.update_data(selected_days=selected)
     await cb.message.edit_reply_markup(reply_markup=days_kb(selected))
     await cb.answer()
 
+
 @dp.callback_query(ScheduleSetup.days, F.data == "tdays_done")
 async def days_done(cb: CallbackQuery, state: FSMContext):
-    data = await state.get_data()
-    selected = sorted(data.get("selected_days",[]))
+    selected = sorted((await state.get_data()).get("selected_days", []))
     if not selected:
-        await cb.answer("Выбери хотя бы один день!", show_alert=True); return
+        return await cb.answer("Выбери хотя бы один день!", show_alert=True)
     await state.update_data(selected_days=selected, day_times={}, time_day_idx=0)
-    first_day = DAYS_RU[selected[0]]
-    await cb.message.edit_text(f"⏰ <b>Время для {first_day}?</b>\n\nНапример: <code>11:00</code>", parse_mode="HTML")
+    await cb.message.edit_text(f"⏰ <b>Время для {DAYS_RU[selected[0]]}?</b>\n\nНапример: <code>11:00</code>",
+                               parse_mode="HTML")
     await state.set_state(ScheduleSetup.day_times)
     await cb.answer()
+
+
+def _sched_lines(day_times: dict) -> str:
+    return "\n".join(f"  {DAYS_RU[int(d)]} — {tm}" for d, tm in sorted(day_times.items(), key=lambda x: int(x[0])))
+
+
+async def _show_sched_confirm(target: Message | CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    day_times = data.get("day_times", {})
+    today = today_seoul()
+    planned = logic.schedule_dates(day_times, today, today + timedelta(days=SCHEDULE_HORIZON_DAYS))
+    if data.get("edit_student_id"):
+        extra = "Будущие непроведённые занятия по старому расписанию будут заменены новыми.\n"
+    else:
+        extra = (f"📅 {({'2x': '2 раза/нед', '3x': '3 раза/нед'}).get(data.get('frequency'), '')}\n"
+                 f"🎁 Бесплатных: {f'{FREE_LESSONS_COUNT} занятий' if data.get('has_free') else 'нет'}\n"
+                 f"💳 Оплата: {'помесячно' if data.get('payment_type') == 'monthly' else 'по занятиям'}\n")
+    await show(target,
+               f"📋 <b>Подтверди расписание:</b>\n\n👤 {h(data['app']['name'])}\n{extra}"
+               f"📆 Дни и время:\n{_sched_lines(day_times)}\n"
+               f"📆 Будет создано занятий на {SCHEDULE_HORIZON_DAYS} дней вперёд: <b>до {len(planned)}</b>\n"
+               f"(дальше бот продлевает расписание автоматически)\n\nВсё верно?",
+               parse_mode="HTML",
+               reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                   InlineKeyboardButton(text="✅ Подтвердить", callback_data="sched_confirm"),
+                   InlineKeyboardButton(text="✏️ Изменить", callback_data="sched_restart"),
+               ], [InlineKeyboardButton(text="❌ Отмена", callback_data="sedit_cancel")]]))
+    await state.set_state(ScheduleSetup.confirm)
+
 
 @dp.message(ScheduleSetup.day_times)
 async def confirm_day_time(msg: Message, state: FSMContext):
     data = await state.get_data()
     selected = data["selected_days"]
-    day_times = data.get("day_times",{})
-    idx = data.get("time_day_idx",0)
-    day_times[str(selected[idx])] = msg.text.strip()
-    await state.update_data(day_times=day_times)
-    next_idx = idx + 1
-    if next_idx < len(selected):
-        await state.update_data(time_day_idx=next_idx)
-        await msg.answer(f"⏰ <b>Время для {DAYS_RU[selected[next_idx]]}?</b>\n\nНапример: <code>15:00</code>",
+    idx = data.get("time_day_idx", 0)
+    tm = logic.normalize_time(msg.text)
+    if not tm:
+        await msg.answer("⚠️ Не понял время. Напиши в формате <code>ЧЧ:ММ</code>, например <code>11:00</code>.\n"
+                         "(Отменить настройку — /start)",
                          parse_mode="HTML")
-    else:
-        await state.update_data(time_day_idx=0)
-        await msg.answer(
-            "🎁 <b>Бесплатные занятия?</b>", parse_mode="HTML",
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
-                InlineKeyboardButton(text="✅ Да, 8 занятий", callback_data="free_yes"),
-                InlineKeyboardButton(text="❌ Нет", callback_data="free_no"),
-            ]]))
-        await state.set_state(ScheduleSetup.has_free)
+        return
+    day_times = data.get("day_times", {})
+    day_times[str(selected[idx])] = tm
+    await state.update_data(day_times=day_times)
+    if idx + 1 < len(selected):
+        await state.update_data(time_day_idx=idx + 1)
+        await msg.answer(f"⏰ <b>Время для {DAYS_RU[selected[idx + 1]]}?</b>\n\nНапример: <code>15:00</code>",
+                         parse_mode="HTML")
+        return
+    if data.get("edit_student_id"):
+        await _show_sched_confirm(msg, state)
+        return
+    await msg.answer("🎁 <b>Бесплатные занятия?</b>", parse_mode="HTML",
+                     reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                         InlineKeyboardButton(text=f"✅ Да, {FREE_LESSONS_COUNT} занятий", callback_data="free_yes"),
+                         InlineKeyboardButton(text="❌ Нет", callback_data="free_no"),
+                     ]]))
+    await state.set_state(ScheduleSetup.has_free)
+
 
 @dp.callback_query(ScheduleSetup.has_free, F.data.startswith("free_"))
 async def confirm_free(cb: CallbackQuery, state: FSMContext):
-    has_free = cb.data == "free_yes"
-    await state.update_data(has_free=has_free)
-    data = await state.get_data()
-    app = data["app"]
-    day_times = data.get("day_times",{})
-    sched_lines = "\n".join(f"  {DAYS_RU[int(d)]} — {t}" for d, t in sorted(day_times.items(), key=lambda x: int(x[0])))
-    freq_label = {"2x":"2 раза/нед","3x":"3 раза/нед"}.get(data.get("frequency",""),"")
-
-    # Предпросмотр — показываем сколько занятий будет создано
-    import calendar as cal2
-    today = today_seoul()
-    preview_sessions = generate_sessions_with_time("PREVIEW", day_times, today.year, today.month)
-    days_left = (date(today.year, today.month, cal2.monthrange(today.year, today.month)[1]) - today).days
-    if days_left < 14:
-        nm = today.month+1 if today.month<12 else 1
-        ny = today.year if today.month<12 else today.year+1
-        preview_sessions += generate_sessions_with_time("PREVIEW", day_times, ny, nm)
-
-    await cb.message.edit_text(
-        f"📋 <b>Подтверди расписание:</b>\n\n"
-        f"👤 {app['name']}\n"
-        f"📅 {freq_label}\n"
-        f"📆 Дни и время:\n{sched_lines}\n"
-        f"🎁 Бесплатных: {'8 занятий' if has_free else 'нет'}\n"
-        f"📆 Создаётся занятий: <b>{len(preview_sessions)}</b>\n\nВсё верно?",
-        parse_mode="HTML",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
-            InlineKeyboardButton(text="✅ Подтвердить", callback_data="sched_confirm"),
-            InlineKeyboardButton(text="✏️ Изменить", callback_data="sched_restart"),
-        ]]))
-    await state.set_state(ScheduleSetup.confirm)
+    await state.update_data(has_free=cb.data == "free_yes")
+    await cb.message.edit_text("💳 <b>Как ученик платит?</b>", parse_mode="HTML",
+                               reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                                   InlineKeyboardButton(text="📅 Помесячно", callback_data="paytype_monthly"),
+                                   InlineKeyboardButton(text="🎟 По занятиям", callback_data="paytype_perSession"),
+                               ]]))
+    await state.set_state(ScheduleSetup.payment_type)
     await cb.answer()
+
+
+@dp.callback_query(ScheduleSetup.payment_type, F.data.startswith("paytype_"))
+async def confirm_paytype(cb: CallbackQuery, state: FSMContext):
+    await state.update_data(payment_type=cb.data.replace("paytype_", ""))
+    await _show_sched_confirm(cb, state)
+    await cb.answer()
+
 
 @dp.callback_query(ScheduleSetup.confirm, F.data == "sched_restart")
 async def sched_restart(cb: CallbackQuery, state: FSMContext):
@@ -1368,736 +1445,1000 @@ async def sched_restart(cb: CallbackQuery, state: FSMContext):
     await state.set_state(ScheduleSetup.days)
     await cb.answer()
 
+
 @dp.callback_query(ScheduleSetup.confirm, F.data == "sched_confirm")
 async def sched_confirm(cb: CallbackQuery, state: FSMContext):
     data = await state.get_data()
-    app  = data["app"]
+    await state.clear()
+    app = data["app"]
     edit_student_id = data.get("edit_student_id")
     day_times = data.get("day_times", {})
-
-    import calendar as cal2
     today = today_seoul()
+    duration = logic.lesson_duration_min(db.get_tutor_store())
+    await cb.message.edit_text("⏳ Сохраняю расписание…")
 
-    if edit_student_id:
-        all_students = db.get_all_students()
-        student = next((s for s in all_students if s["id"] == edit_student_id), None)
-        if not student:
-            await cb.message.edit_text("❌ Ученик не найден.")
-            await state.clear(); await cb.answer(); return
-    else:
-        student = db.create_student({
-            "name":         app["name"], "level": app.get("level",""),
-            "start_date":   today.isoformat(), "has_free": data["has_free"],
-            "free_count":   8 if data["has_free"] else 0, "frequency": data["frequency"],
-            "payment_type": "perSession", "notes": app.get("message") or "",
-            "telegram_id":  app.get("telegram_id"), "telegram_lang": app.get("lang","ru"),
-        })
+    try:
+        if edit_student_id:
+            student = db.get_student(edit_student_id)
+            if not student:
+                await cb.message.edit_text("❌ Ученик не найден.")
+                return await cb.answer()
+            targets = db.group_members(student)          # у пары/группы расписание общее
+        else:
+            fields = {
+                "name": app["name"], "level": app.get("level") or "", "frequency": data["frequency"],
+                "has_free": data["has_free"], "free_count": FREE_LESSONS_COUNT if data["has_free"] else 0,
+                "payment_type": data.get("payment_type", "perSession"),
+                "telegram_id": app.get("telegram_id"), "telegram_lang": app.get("lang", "ru"),
+                "username": app.get("username"),
+            }
+            notes = "\n".join(x for x in [app.get("preferred_time") and f"Удобное время: {app['preferred_time']}",
+                                          app.get("message")] if x)
+            student = db.get_student_by_telegram(app["telegram_id"]) if app.get("telegram_id") else None
+            if student:   # уже есть в базе (например, повторная заявка) — обновляем, а не дублируем
+                db.update_student(student["id"], fields)
+                student = {**student, **fields}
+            else:
+                student = db.create_student({**fields, "start_date": today.isoformat(), "notes": notes})
+            targets = [student]
+        created, conflicts, removed = apply_schedule(targets, day_times, duration, replace_old=bool(edit_student_id))
+        if not edit_student_id and data.get("app_id"):
+            db.update_application(data["app_id"], "approved")
+    except Exception as e:
+        log.exception("sched_confirm failed")
+        await cb.message.edit_text(f"❌ Ошибка при сохранении: {h(str(e))[:300]}\n\nПроверьте, что schema.sql запущен в Supabase.",
+                                   parse_mode="HTML")
+        return await cb.answer()
 
-    sessions = generate_sessions_with_time(student["id"], day_times, today.year, today.month)
-    days_left = (date(today.year, today.month, cal2.monthrange(today.year, today.month)[1]) - today).days
-    if days_left < 14:
-        nm = today.month+1 if today.month<12 else 1
-        ny = today.year if today.month<12 else today.year+1
-        sessions += generate_sessions_with_time(student["id"], day_times, ny, nm)
+    names = {s["id"]: s["name"] for s in db.get_all_students()} if conflicts else {}
+    conflict_text = ""
+    if conflicts:
+        conflict_text = "\n\n⚠️ <b>Не созданы (время занято):</b>\n" + "\n".join(
+            f"  {date_label(d)} {tm} — занято: {h(names.get(other, '?'))}" for d, tm, other in conflicts)
+    head = "✅ <b>Расписание обновлено!</b>" if edit_student_id else f"✅ <b>Готово!</b> {h(app['name'])} добавлен(а) в ученики"
+    removed_text = f"\n🗑 Удалено старых занятий: {removed}" if removed else ""
+    who = ", ".join(h(x["name"]) for x in targets)
+    await cb.message.edit_text(f"{head}\n\n👤 {who}\n📆\n{_sched_lines(day_times)}\n"
+                               f"📅 Создано занятий: {created}{removed_text}{conflict_text}", parse_mode="HTML")
 
-    for s in sessions:
-        db.add_session_direct(s)
-    db.save_student_schedule(student["id"], day_times)
+    for st in targets:
+        if not st.get("telegram_id"):
+            continue
+        lang = st.get("telegram_lang") or "ru"
+        days = DAYS_RU if lang == "ru" else DAYS_EN
+        sched = "\n".join(f"  {days[int(d)]} — {tm}" for d, tm in sorted(day_times.items(), key=lambda x: int(x[0])))
+        text = (t(lang, "approved") if not edit_student_id
+                else L(lang, "📅 Ваше расписание обновлено!", "📅 Your schedule has been updated!"))
+        upcoming = db.get_upcoming_sessions_for_student(st["id"])
+        await safe_send(st["telegram_id"], f"{text}\n\n{sched}",
+                        reply_markup=student_kb(lang, has_upcoming=bool(upcoming)))
+    await cb.answer()
 
-    if not edit_student_id and data.get("app_id"):
-        try: db.update_application(data["app_id"], "approved")
-        except Exception: pass
-
-    sched_lines = "\n".join(f"  {DAYS_RU[int(d)]} — {t}" for d, t in sorted(day_times.items(), key=lambda x: int(x[0])))
-
-    if edit_student_id:
-        await cb.message.edit_text(
-            f"✅ <b>Расписание обновлено!</b>\n\n👤 {student['name']}\n📆:\n{sched_lines}\n📅 Создано занятий: {len(sessions)}",
-            parse_mode="HTML")
-    else:
-        await cb.message.edit_text(
-            f"✅ <b>Готово!</b>\n\n👤 {app['name']} добавлен\n📆:\n{sched_lines}\n📅 Создано занятий: {len(sessions)}\n\nЗанятия в системе! 🎉",
-            parse_mode="HTML")
-        lang = app.get("lang","ru")
-        try: await bot.send_message(app.get("telegram_id"), t(lang, "approved"))
-        except Exception: pass
-    await state.clear(); await cb.answer()
+# ── Перенос занятия учеником ──────────────────────────────────────────────────
 
 
-# ── Перенос занятия ───────────────────────────────────────────────────────────
-
-@dp.message(F.text.in_({"🔄 Перенести занятие", "🔄 Reschedule lesson"}))
+@dp.message(F.text.in_(BTN["reschedule"]))
+@dp.message(Command("reschedule"))
 async def cmd_reschedule(msg: Message, state: FSMContext):
-    lang = get_lang(msg.from_user)
     student = db.get_student_by_telegram(msg.from_user.id)
+    lang = user_lang(msg.from_user, student)
     if not student:
-        await msg.answer("Вы ещё не зарегистрированы." if lang=="ru" else "You are not registered."); return
-    lang = student.get("telegram_lang", lang)
-
-    sessions = db.get_sessions_for_student(student["id"])
-    today_str = today_seoul().isoformat()
-    upcoming = sorted(
-        [s for s in sessions if s.get("date","") >= today_str
-         and not s.get("held") and s.get("status","scheduled") not in ("cancelled","rescheduled")],
-        key=lambda s: (s["date"], s.get("time",""))
-    )
-
+        await msg.answer(L(lang, "Вы ещё не зарегистрированы.", "You are not registered yet."))
+        return
+    upcoming = db.get_upcoming_sessions_for_student(student["id"])
     if not upcoming:
-        await msg.answer("📅 Нет предстоящих занятий для переноса." if lang=="ru"
-                         else "📅 No upcoming lessons to reschedule."); return
-
-    days_ru = ["Пн","Вт","Ср","Чт","Пт","Сб","Вс"]
-    buttons = []
-    for s in upcoming[:5]:
-        d = date.fromisoformat(s["date"])
-        dow = days_ru[d.weekday()]
-        time_str = f" {s['time']}" if s.get("time") else ""
-        label = f"📅 {dow}, {fmt_date(d)}{time_str}"
-        buttons.append([InlineKeyboardButton(text=label, callback_data=f"rsch_{s['id']}")])
-    buttons.append([InlineKeyboardButton(text="❌ Отмена" if lang=="ru" else "❌ Cancel",
-                                         callback_data="rsch_cancel")])
-
+        await msg.answer(L(lang, "📅 Нет предстоящих занятий для переноса.", "📅 No upcoming lessons to reschedule."))
+        return
+    buttons = [[InlineKeyboardButton(text=f"📅 {date_label(to_date(s['date']), lang)} {s.get('time') or ''}",
+                                     callback_data=f"rsch_{s['id']}")] for s in upcoming[:6]]
+    buttons.append(cancel_btn(lang, "rsch_cancel"))
+    await state.clear()
     await state.update_data(student_id=student["id"], student_name=student["name"], lang=lang)
-    await msg.answer(
-        "🔄 <b>Какое занятие перенести?</b>" if lang=="ru" else "🔄 <b>Which lesson to reschedule?</b>",
-        parse_mode="HTML",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons)
-    )
+    await msg.answer(L(lang, "🔄 <b>Какое занятие перенести?</b>", "🔄 <b>Which lesson to reschedule?</b>"),
+                     parse_mode="HTML", reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
     await state.set_state(RescheduleLesson.session_select)
+
+
+@dp.callback_query(F.data == "rsch_cancel")
+async def rsch_cancel(cb: CallbackQuery, state: FSMContext):
+    lang = (await state.get_data()).get("lang") or _cb_lang(cb)
+    await state.clear()
+    await cb.message.edit_text(L(lang, "Отменено.", "Cancelled."))
+    await cb.answer()
+
+
+async def _rsch_show_dates(cb: CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    lang = data.get("lang", "ru")
+    available = available_dates(exclude_session_id=data["old_ids"])
+    if not available:
+        await state.clear()
+        await cb.message.edit_text(L(lang, "😔 Нет доступных дат для переноса. Напишите преподавателю.",
+                                     "😔 No available dates. Please contact the teacher."))
+        return await cb.answer()
+    await cb.message.edit_text(
+        L(lang, f"🔄 Перенос занятия: <b>{data['old_info']}</b>\n\n📅 Выберите новую дату:",
+          f"🔄 Reschedule: <b>{data['old_info']}</b>\n\n📅 Choose a new date:"),
+        parse_mode="HTML", reply_markup=dates_keyboard(available, "rschdate_", lang, "rsch_cancel"))
+    await state.set_state(RescheduleLesson.date_select)
+    await cb.answer()
+
 
 @dp.callback_query(RescheduleLesson.session_select, F.data.startswith("rsch_"))
 async def rsch_session_selected(cb: CallbackQuery, state: FSMContext):
-    if cb.data == "rsch_cancel":
-        await state.clear(); await cb.message.edit_text("Отменено."); await cb.answer(); return
-
-    old_session_id = cb.data.replace("rsch_","")
     data = await state.get_data()
-    lang = data.get("lang","ru")
+    lang = data.get("lang", "ru")
+    old = db.get_session(cb.data.replace("rsch_", ""))
+    if not old or old.get("student_id") != data.get("student_id") or not logic.is_active(old) or old.get("held"):
+        return await cb.answer(L(lang, "Занятие не найдено", "Lesson not found"), show_alert=True)
+    old_info = f"{date_label(to_date(old['date']), lang)} {old.get('time') or ''}".strip()
+    group = lesson_sessions(old)       # у пары переносится общее занятие целиком
+    await state.update_data(old_session_id=old["id"], old_info=old_info,
+                            old_ids=[x["id"] for x in group],
+                            old_pairs=[[x["student_id"], x["id"]] for x in group])
+    await _rsch_show_dates(cb, state)
 
-    # Находим выбранное занятие
-    sessions = db.get_sessions_for_student(data["student_id"])
-    old_session = next((s for s in sessions if s["id"] == old_session_id), None)
-    if not old_session:
-        await cb.answer("Занятие не найдено", show_alert=True); return
-
-    days_ru = ["Пн","Вт","Ср","Чт","Пт","Сб","Вс"]
-    d = date.fromisoformat(old_session["date"])
-    dow = days_ru[d.weekday()]
-    old_info = f"{dow}, {fmt_date(d)}" + (f" {old_session['time']}" if old_session.get("time") else "")
-
-    await state.update_data(old_session_id=old_session_id, old_info=old_info)
-
-    # Показываем доступные даты для переноса
-    available = get_available_dates()
-    if not available:
-        await cb.message.edit_text(
-            "😔 Нет доступных дат для переноса." if lang=="ru" else "😔 No available dates for rescheduling."
-        )
-        await state.clear(); await cb.answer(); return
-
-    buttons = []
-    for avail_date, slots in available[:14]:
-        dow_new = days_ru[avail_date.weekday()]
-        label = f"{dow_new} {fmt_date(avail_date)} — {len(slots)} окн{'о' if len(slots)==1 else 'а' if len(slots)<5 else 'ов'}"
-        buttons.append([InlineKeyboardButton(text=label, callback_data=f"rschdate_{avail_date.isoformat()}")])
-    buttons.append([InlineKeyboardButton(text="❌ Отмена" if lang=="ru" else "❌ Cancel",
-                                         callback_data="rsch_cancel2")])
-
-    await cb.message.edit_text(
-        f"🔄 Перенос занятия: <b>{old_info}</b>\n\n📅 Выберите новую дату:" if lang=="ru"
-        else f"🔄 Reschedule: <b>{old_info}</b>\n\n📅 Choose new date:",
-        parse_mode="HTML",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons)
-    )
-    await state.set_state(RescheduleLesson.date_select)
-    await cb.answer()
-
-@dp.callback_query(RescheduleLesson.date_select, F.data == "rsch_cancel2")
-async def rsch_cancel2(cb: CallbackQuery, state: FSMContext):
-    await state.clear(); await cb.message.edit_text("Отменено."); await cb.answer()
-
-@dp.callback_query(RescheduleLesson.date_select, F.data.startswith("rschdate_"))
-async def rsch_date_selected(cb: CallbackQuery, state: FSMContext):
-    new_date_str = cb.data.replace("rschdate_","")
-    new_date = date.fromisoformat(new_date_str)
-    data = await state.get_data()
-    lang = data.get("lang","ru")
-
-    slots = get_free_slots(new_date)
-    if not slots:
-        next_avail = find_next_available(new_date)
-        if next_avail:
-            nd, ns = next_avail
-            days_ru = ["Пн","Вт","Ср","Чт","Пт","Сб","Вс"]
-            await cb.answer(
-                f"На {fmt_date(new_date)} нет окон. Попробуй {days_ru[nd.weekday()]} {fmt_date(nd)}",
-                show_alert=True)
-        else:
-            await cb.answer("Нет свободных дат.", show_alert=True)
-        return
-
-    await state.update_data(new_date=new_date_str)
-    days_ru = ["Пн","Вт","Ср","Чт","Пт","Сб","Вс"]
-    dow = days_ru[new_date.weekday()]
-
-    buttons = []
-    row = []
-    for slot in slots:
-        row.append(InlineKeyboardButton(text=f"⏰ {slot}", callback_data=f"rschtime_{slot}"))
-        if len(row) == 3:
-            buttons.append(row); row = []
-    if row: buttons.append(row)
-    buttons.append([InlineKeyboardButton(text="🔙 Другая дата", callback_data="rsch_back_dates")])
-
-    await cb.message.edit_text(
-        f"📅 <b>{dow}, {fmt_date(new_date)}</b>\n\nВыберите новое время:" if lang=="ru"
-        else f"📅 <b>{new_date.strftime('%A')}, {fmt_date(new_date)}</b>\n\nChoose new time:",
-        parse_mode="HTML",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons)
-    )
-    await state.set_state(RescheduleLesson.time_select)
-    await cb.answer()
 
 @dp.callback_query(RescheduleLesson.time_select, F.data == "rsch_back_dates")
 async def rsch_back_dates(cb: CallbackQuery, state: FSMContext):
+    await _rsch_show_dates(cb, state)
+
+
+@dp.callback_query(RescheduleLesson.date_select, F.data.startswith("rschdate_"))
+async def rsch_date_selected(cb: CallbackQuery, state: FSMContext):
     data = await state.get_data()
-    lang = data.get("lang","ru")
-    available = get_available_dates()
-    days_ru = ["Пн","Вт","Ср","Чт","Пт","Сб","Вс"]
-    buttons = []
-    for avail_date, slots in available[:14]:
-        dow_new = days_ru[avail_date.weekday()]
-        label = f"{dow_new} {fmt_date(avail_date)} — {len(slots)} окн{'о' if len(slots)==1 else 'а' if len(slots)<5 else 'ов'}"
-        buttons.append([InlineKeyboardButton(text=label, callback_data=f"rschdate_{avail_date.isoformat()}")])
-    buttons.append([InlineKeyboardButton(text="❌ Отмена", callback_data="rsch_cancel2")])
-    old_info = data.get("old_info","")
+    lang = data.get("lang", "ru")
+    new_date = date.fromisoformat(cb.data.replace("rschdate_", ""))
+    slots = free_slots_on(new_date, exclude_session_id=data["old_ids"])
+    if not slots:
+        return await cb.answer(L(lang, "На эту дату окон уже нет.", "No free slots on this date."), show_alert=True)
+    await state.update_data(new_date=new_date.isoformat())
     await cb.message.edit_text(
-        f"🔄 Перенос: <b>{old_info}</b>\n\n📅 Выберите дату:" if lang=="ru"
-        else f"🔄 Reschedule: <b>{old_info}</b>\n\n📅 Choose date:",
-        parse_mode="HTML",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons)
-    )
-    await state.set_state(RescheduleLesson.date_select)
+        L(lang, f"📅 <b>{date_label(new_date, lang)}</b>\n\nВыберите новое время:",
+          f"📅 <b>{date_label(new_date, lang)}</b>\n\nChoose a new time:"),
+        parse_mode="HTML", reply_markup=times_keyboard(slots, "rschtime_", lang, "rsch_back_dates", "rsch_cancel"))
+    await state.set_state(RescheduleLesson.time_select)
     await cb.answer()
+
 
 @dp.callback_query(RescheduleLesson.time_select, F.data.startswith("rschtime_"))
 async def rsch_time_selected(cb: CallbackQuery, state: FSMContext):
-    new_time = cb.data.replace("rschtime_","")
+    new_time = cb.data.replace("rschtime_", "")
     data = await state.get_data()
-    lang = data.get("lang","ru")
+    lang = data.get("lang", "ru")
     new_date = date.fromisoformat(data["new_date"])
-
-    # Проверка доступности
-    slots = get_free_slots(new_date)
-    if new_time not in slots:
-        await cb.answer("Это время уже занято." if lang=="ru" else "This slot is taken.", show_alert=True)
-        return
-
+    if new_time not in free_slots_on(new_date, exclude_session_id=data["old_ids"]):
+        return await cb.answer(L(lang, "Это время уже занято.", "This slot is taken."), show_alert=True)
     await state.update_data(new_time=new_time)
-    days_ru = ["Пн","Вт","Ср","Чт","Пт","Сб","Вс"]
-    dow = days_ru[new_date.weekday()]
-    new_info = f"{dow}, {fmt_date(new_date)} {new_time}"
-    old_info = data.get("old_info","")
-
+    new_info = f"{date_label(new_date, lang)} {new_time}"
     await cb.message.edit_text(
-        f"🔄 <b>Подтвердите перенос:</b>\n\n"
-        f"❌ Было: {old_info}\n"
-        f"✅ Станет: {new_info}\n\n"
-        f"Запрос будет отправлен преподавателю." if lang=="ru" else
-        f"🔄 <b>Confirm reschedule:</b>\n\n"
-        f"❌ Was: {old_info}\n"
-        f"✅ New: {new_info}\n\n"
-        f"Request will be sent to the teacher.",
+        L(lang, f"🔄 <b>Подтвердите перенос:</b>\n\n❌ Было: {data['old_info']}\n✅ Станет: {new_info}",
+          f"🔄 <b>Confirm reschedule:</b>\n\n❌ Was: {data['old_info']}\n✅ New: {new_info}"),
         parse_mode="HTML",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="✅ Подтвердить" if lang=="ru" else "✅ Confirm",
-                                  callback_data="rsch_confirm")],
-            [InlineKeyboardButton(text="❌ Отмена" if lang=="ru" else "❌ Cancel",
-                                  callback_data="rsch_cancel2")],
-        ])
-    )
+            [InlineKeyboardButton(text=L(lang, "✅ Подтвердить", "✅ Confirm"), callback_data="rsch_confirm")],
+            cancel_btn(lang, "rsch_cancel"),
+        ]))
     await state.set_state(RescheduleLesson.confirm)
     await cb.answer()
+
 
 @dp.callback_query(RescheduleLesson.confirm, F.data == "rsch_confirm")
 async def rsch_confirmed(cb: CallbackQuery, state: FSMContext):
     data = await state.get_data()
-    lang = data.get("lang","ru")
-    old_session_id = data["old_session_id"]
-    student_id     = data["student_id"]
-    student_name   = data["student_name"]
-    new_date_str   = data["new_date"]
-    new_time       = data["new_time"]
-    old_info       = data.get("old_info","")
-
-    # Финальная проверка
-    slots = get_free_slots(date.fromisoformat(new_date_str))
-    if new_time not in slots:
-        await cb.answer("Время уже занято. Выберите другое." if lang=="ru"
-                        else "Time slot taken. Choose another.", show_alert=True)
-        await state.clear(); return
-
-    # Атомарный перенос через RPC
-    new_session_id = str(uuid.uuid4())
-    result = db.reschedule_lesson_atomic(
-        old_session_id=old_session_id,
-        new_session_id=new_session_id,
-        student_id=student_id,
-        new_date=new_date_str,
-        new_time=new_time,
-        reason="Перенос по запросу ученика"
-    )
-    log.info(f"reschedule_atomic result: {result}")
-
-    days_ru = ["Пн","Вт","Ср","Чт","Пт","Сб","Вс"]
+    lang = data.get("lang", "ru")
+    old_id, student_id = data["old_session_id"], data["student_id"]
+    new_date_str, new_time = data["new_date"], data["new_time"]
     nd = date.fromisoformat(new_date_str)
-    new_info = f"{days_ru[nd.weekday()]}, {fmt_date(nd)} {new_time}"
+    if new_time not in free_slots_on(nd, exclude_session_id=data.get("old_ids") or [old_id]):
+        await state.clear()
+        await cb.message.edit_text(L(lang, "😔 Это время уже заняли. Попробуйте ещё раз.",
+                                     "😔 This time was just taken. Please try again."))
+        return await cb.answer()
+
+    duration = logic.lesson_duration_min(db.get_tutor_store())
+    pairs = data.get("old_pairs") or [[student_id, old_id]]
+    pairs.sort(key=lambda p: p[1] != old_id)          # сначала своё занятие
+    moved_mates = []
+
+    def move(sid, sess_id):
+        new_id = str(uuid.uuid4())
+        try:
+            return db.reschedule_lesson_atomic(sess_id, new_id, sid, new_date_str, new_time,
+                                               "Перенос по запросу ученика", duration)
+        except RpcMissing:
+            db.cancel_lesson_atomic(sess_id, "Перенос по запросу ученика")
+            db.add_session({"id": new_id, "student_id": sid, "date": new_date_str, "time": new_time,
+                            "rescheduled_from": sess_id})
+            return {"ok": True}
+
+    try:
+        result = move(student_id, old_id)
+        if result.get("ok"):
+            for sid, sess_id in pairs:
+                if sess_id != old_id and move(sid, sess_id).get("ok"):
+                    moved_mates.append(sid)
+    except Exception as e:
+        log.error("reschedule failed: %s", e)
+        result = {"ok": False, "reason": str(e)}
+    await state.clear()
 
     if not result.get("ok"):
-        reason = result.get("reason","")
-        if reason == "time_conflict":
-            await cb.answer("Время уже занято другим учеником!" if lang=="ru"
-                            else "Time slot taken by another student!", show_alert=True)
-        else:
-            # Fallback: прямая запись
-            try:
-                db._patch_session_status(old_session_id, "rescheduled")
-                db.add_session_direct({
-                    "id": new_session_id, "student_id": student_id,
-                    "date": new_date_str, "time": new_time,
-                    "held": False, "paid": False, "status": "scheduled",
-                    "rescheduled_from": old_session_id,
-                })
-                result = {"ok": True}
-            except Exception as e:
-                log.error(f"reschedule fallback failed: {e}")
-                await cb.answer("Ошибка переноса", show_alert=True)
-                await state.clear(); return
+        msg = (L(lang, "😔 Это время уже занято другим учеником.", "😔 This time is taken by another student.")
+               if result.get("reason") == "time_conflict"
+               else L(lang, "😔 Не удалось перенести занятие. Напишите преподавателю.",
+                      "😔 Could not reschedule. Please contact the teacher."))
+        await cb.message.edit_text(msg)
+        return await cb.answer()
 
-    if result.get("ok"):
-        await cb.message.edit_text(
-            f"✅ Запрос на перенос отправлен!\n\n❌ Было: {old_info}\n✅ Станет: {new_info}" if lang=="ru"
-            else f"✅ Reschedule request sent!\n\n❌ Was: {old_info}\n✅ New: {new_info}"
-        )
-        # Уведомляем преподавателя
-        await bot.send_message(
-            TUTOR_ID,
-            f"🔄 <b>Запрос на перенос занятия</b>\n\n"
-            f"👤 {student_name}\n"
-            f"❌ Было: {old_info}\n"
-            f"✅ Новое: {new_info}",
-            parse_mode="HTML"
-        )
-
-    await state.clear()
+    new_info = f"{date_label(nd, lang)} {new_time}"
+    await cb.message.edit_text(L(lang, f"✅ Занятие перенесено!\n\n❌ Было: {data['old_info']}\n✅ Теперь: {new_info}",
+                                 f"✅ Lesson rescheduled!\n\n❌ Was: {data['old_info']}\n✅ Now: {new_info}"))
+    mates = [db.get_student(sid) for sid in moved_mates]
+    mates_text = ("\n👥 Перенесено и для: " + ", ".join(h(m["name"]) for m in mates if m)) if mates else ""
+    await notify_tutor(f"🔄 <b>Ученик перенёс занятие</b>\n\n👤 {user_link(cb.from_user.id, data['student_name'], cb.from_user.username)}\n"
+                       f"❌ Было: {h(data['old_info'])}\n✅ Стало: {date_label(nd)} {new_time}{mates_text}")
+    for m in mates:
+        if m and m.get("telegram_id"):
+            ml = m.get("telegram_lang") or "ru"
+            await safe_send(m["telegram_id"], L(ml,
+                f"🔄 {data['student_name']} перенёс(ла) ваше общее занятие.\n\n✅ Новое время: {date_label(nd, ml)} {new_time}",
+                f"🔄 {data['student_name']} rescheduled your shared lesson.\n\n✅ New time: {date_label(nd, ml)} {new_time}"))
     await cb.answer()
-
 
 # ── Команды преподавателя ─────────────────────────────────────────────────────
 
+
 @dp.message(F.text == "📋 Заявки")
+@dp.message(Command("applications"))
 async def cmd_applications(msg: Message, state: FSMContext):
-    if msg.from_user.id != TUTOR_ID: return
+    if not is_tutor(msg.from_user.id):
+        return
+    await state.clear()
     apps = db.get_new_applications()
     if not apps:
-        await msg.answer("📭 Нет новых заявок."); return
+        await msg.answer("📭 Нет новых заявок.")
+        return
     text = f"📋 <b>Новые заявки ({len(apps)}):</b>\n\n"
     buttons = []
     for app in apps:
-        is_lesson = str(app.get("message","")).count("-") == 4
-        pref = app.get("preferred_time","—")
-        text += f"👤 <b>{app['name']}</b>\n"
-        if is_lesson:
-            text += f"📅 Запрос занятия: {pref}\n\n"
-            req_id = app["id"].replace("-","")
-            buttons.append([
-                InlineKeyboardButton(text=f"✅ Утвердить — {app['name']}", callback_data=f"apl_{req_id}"),
-                InlineKeyboardButton(text="❌", callback_data=f"rjl_{req_id}"),
-            ])
+        text += f"👤 <b>{h(app['name'])}</b>\n"
+        if logic.is_lesson_request(app):
+            _, ld, lt = _lesson_request_fields(app)
+            try:
+                when = f"{date_label(date.fromisoformat(ld))} {lt}"
+            except Exception:
+                when = f"{ld} {lt}"
+            text += f"📅 Запрос занятия: {h(when)}\n\n"
+            req = app["id"].replace("-", "")
+            buttons.append([InlineKeyboardButton(text=f"✅ {app['name']} — {when}", callback_data=f"apl_{req}"),
+                            InlineKeyboardButton(text="❌", callback_data=f"rjl_{req}")])
         else:
-            freq = {"2x":"2×/нед","3x":"3×/нед"}.get(app.get("frequency",""),"")
-            text += f"📊 {app.get('level','—')} · {freq}\n⏰ {pref}\n\n"
-            buttons.append([
-                InlineKeyboardButton(text=f"✅ {app['name']}", callback_data=f"pickapp_{app['id']}"),
-                InlineKeyboardButton(text="❌", callback_data=f"reject_{app['id']}_{app['telegram_id']}_{app.get('lang','ru')}"),
-            ])
-    await msg.answer(text, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
-    await state.set_state(ScheduleSetup.select_app)
+            freq = {"2x": "2×/нед", "3x": "3×/нед"}.get(app.get("frequency") or "", "")
+            text += f"🌱 Пробное · {h(app.get('level') or '—')} · {freq}\n⏰ {h(app.get('preferred_time') or '—')}\n\n"
+            buttons.append([InlineKeyboardButton(text=f"✅ {app['name']} — составить расписание", callback_data=f"pickapp_{app['id']}"),
+                            InlineKeyboardButton(text="❌", callback_data=f"rejapp_{app['id']}")])
+    await msg.answer(text[:4000], parse_mode="HTML", reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
 
-@dp.callback_query(F.data.startswith("reject_"))
+
+@dp.callback_query(F.data.startswith("rejapp_") | F.data.startswith("reject_"))
 async def reject_application(cb: CallbackQuery):
-    if cb.from_user.id != TUTOR_ID: return
-    parts = cb.data.split("_", 3)
-    if len(parts) < 4: return
-    _, app_id, student_tg_id, lang = parts
-    db.update_application(app_id, "rejected")
-    await cb.message.edit_reply_markup(reply_markup=None)
-    await cb.message.answer("❌ Заявка отклонена.")
-    text_ru = "😔 К сожалению, в данный момент нет свободных мест."
-    text_en = "😔 Unfortunately, there are no available spots right now."
-    try:
-        await bot.send_message(int(student_tg_id), text_ru if lang=="ru" else text_en)
-    except Exception: pass
+    if not is_tutor(cb.from_user.id):
+        return await cb.answer("Нет доступа", show_alert=True)
+    app_id = cb.data.split("_")[1]                # поддерживает и старый формат reject_<id>_<tg>_<lang>
+    app = db.get_application(app_id)
+    if not app:
+        return await cb.answer("Заявка не найдена", show_alert=True)
+    if app.get("status") != "new":
+        return await cb.answer(f"Заявка уже обработана ({app.get('status')})", show_alert=True)
+    db.update_application(app["id"], "rejected")
+    await mark_request_done(cb, app["id"], f"❌ Заявка {h(app['name'])} отклонена.")
+    await safe_send(app["telegram_id"], t(app.get("lang") or "ru", "rejected"))
     await cb.answer()
+
 
 @dp.message(F.text == "👥 Ученики")
 @dp.message(Command("students"))
 async def cmd_students(msg: Message):
-    if msg.from_user.id != TUTOR_ID: return
+    if not is_tutor(msg.from_user.id):
+        return
     students = db.get_all_students()
     if not students:
-        await msg.answer("Учеников нет."); return
-    lines = [f"👥 <b>Ученики ({len(students)}):</b>\n"]
-    for s in students:
-        freq = {"2x":"2×/нед","3x":"3×/нед"}.get(s["frequency"],"")
-        tg = " ✅" if s.get("telegram_id") else " (не в боте)"
-        lines.append(f"• {s['name']} — {freq}{tg}")
-    await msg.answer("\n".join(lines), parse_mode="HTML")
+        await msg.answer("Учеников нет.")
+        return
+    debts = {s["id"]: s["debt"] for s in db.get_students_with_debt()}
+    groups = {g["id"]: g["name"] for g in db.get_groups()}
+    lines = [f"👥 <b>Ученики ({len(students)}):</b>"]
+    for status, label in db.STATUSES.items():
+        part = [s for s in students if db.student_status(s) == status]
+        if not part:
+            continue
+        lines.append(f"\n<b>{label} ({len(part)})</b>")
+        for s in part:
+            freq = {"2x": "2×/нед", "3x": "3×/нед"}.get(s.get("frequency"), "")
+            tg = " ✅" if s.get("telegram_id") else " (не в боте)"
+            debt = f" · долг {fmt_krw(debts[s['id']])}" if s["id"] in debts else ""
+            grp = f" · 👥 {h(groups[s['group_id']])}" if s.get("group_id") in groups else ""
+            lines.append(f"• {h(s['name'])} — {freq}{tg}{grp}{debt}")
+    lines.append("\nУченик без ✅ может привязать Telegram командой /link Имя")
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔄 Изменить статус ученика",
+                                                                     callback_data="st_pick")]])
+    await msg.answer("\n".join(lines), parse_mode="HTML", reply_markup=kb)
+
+
+@dp.callback_query(F.data == "st_pick")
+async def status_pick(cb: CallbackQuery):
+    if not is_tutor(cb.from_user.id):
+        return await cb.answer()
+    icons = {k: v.split()[0] for k, v in db.STATUSES.items()}
+    rows = [[InlineKeyboardButton(text=f"{icons[db.student_status(s)]} {s['name']}", callback_data=f"st_s_{s['id']}")]
+            for s in db.get_all_students()]
+    await cb.message.answer("Чей статус изменить?", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+    await cb.answer()
+
+
+@dp.callback_query(F.data.startswith("st_s_"))
+async def status_student(cb: CallbackQuery):
+    if not is_tutor(cb.from_user.id):
+        return await cb.answer()
+    st = db.get_student(cb.data[5:])
+    if not st:
+        return await cb.answer("Ученик не найден", show_alert=True)
+    cur = db.student_status(st)
+    rows = [[InlineKeyboardButton(text=label, callback_data=f"st_v_{key}_{st['id']}")]
+            for key, label in db.STATUSES.items() if key != cur]
+    await cb.message.edit_text(
+        f"👤 <b>{h(st['name'])}</b>\nСейчас: {db.STATUSES[cur]}\n\n"
+        "«Ожидает» и «Приостановлен»: будущие занятия убираются, новые по расписанию не создаются, "
+        "напоминания и Zoom не приходят. Расписание сохраняется — при возврате в «Активен» "
+        "занятия создадутся снова.", parse_mode="HTML", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+    await cb.answer()
+
+
+@dp.callback_query(F.data.startswith("st_v_"))
+async def status_set(cb: CallbackQuery):
+    if not is_tutor(cb.from_user.id):
+        return await cb.answer()
+    status, sid = cb.data[5:].split("_", 1)
+    try:
+        removed, created, conflicts = db.set_student_status(sid, status, SCHEDULE_HORIZON_DAYS)
+    except Exception as e:
+        log.exception("set status failed")
+        await cb.message.edit_text(f"❌ Не удалось изменить статус: {h(str(e))}\n"
+                                   "Проверьте, что обновлённый schema.sql выполнен в Supabase.", parse_mode="HTML")
+        return await cb.answer()
+    st = db.get_student(sid)
+    text = f"✅ {h(st['name'])}: {db.STATUSES[status]}"
+    if removed:
+        text += f"\n🗑 Убрано будущих занятий: {removed}"
+    if created:
+        text += f"\n📅 Создано занятий по расписанию: {created}"
+    if conflicts:
+        text += "\n⚠️ Не создано (время занято):\n" + "\n".join(f"  {date_label(d)} {tm}" for d, tm, _ in conflicts[:10])
+    await cb.message.edit_text(text, parse_mode="HTML")
+    await cb.answer()
+
 
 @dp.message(F.text == "💸 Должники")
 @dp.message(Command("debtors"))
 async def cmd_debtors(msg: Message):
-    if msg.from_user.id != TUTOR_ID: return
+    if not is_tutor(msg.from_user.id):
+        return
     debtors = db.get_students_with_debt()
     if not debtors:
-        await msg.answer("🎉 Долгов нет!"); return
-    lines = ["💸 <b>Должники:</b>\n"]
-    total = 0
-    for s in debtors:
-        fmt = f"{s['debt']:,}".replace(",", " ")
-        lines.append(f"• {s['name']} — {fmt} ₩")
-        total += s["debt"]
-    lines.append(f"\n<b>Итого: {f'{total:,}'.replace(',', ' ')} ₩</b>")
+        await msg.answer("🎉 Долгов нет!")
+        return
+    lines = ["💸 <b>Должники:</b>\n"] + [f"• {h(s['name'])} — {fmt_krw(s['debt'])}" for s in debtors]
+    lines.append(f"\n<b>Итого: {fmt_krw(sum(s['debt'] for s in debtors))}</b>")
     await msg.answer("\n".join(lines), parse_mode="HTML")
+
+
+# ── Пары и группы (ученики, которые занимаются вместе) ────────────────────────
+
+
+def _sched_short(day_times: dict) -> str:
+    if not day_times:
+        return "нет расписания"
+    return ", ".join(f"{DAYS_RU[int(d)][:2]} {tm}" for d, tm in sorted(day_times.items(), key=lambda x: int(x[0])))
+
+
+def _day_times(student_id: str) -> dict:
+    out = {}
+    for r in db.get_student_schedule(student_id):
+        tm = logic.normalize_time(r.get("time"))
+        if tm:
+            out[str(int(r["dow"]))] = tm
+    return out
+
+
+async def _groups_overview(target: Message, edit: bool = False):
+    groups = db.get_groups()
+    students = db.get_all_students()
+    lines = ["👥 <b>Пары и группы</b>\n",
+             "Ученики группы занимаются вместе: одно занятие на всех, общее расписание, "
+             "одна ссылка на Zoom. Оплату бот по-прежнему считает каждому отдельно.\n"]
+    rows = []
+    for g in groups:
+        members = [s for s in students if s.get("group_id") == g["id"]]
+        sched = _sched_short(_day_times(members[0]["id"])) if members else "—"
+        zoom = " · 💻 своя ссылка" if g.get("zoom_link") else ""
+        lines.append(f"• <b>{h(g['name'])}</b>: {', '.join(h(m['name']) for m in members) or '—'}\n   📆 {sched}{zoom}")
+        rows.append([InlineKeyboardButton(text=f"❌ Разъединить: {g['name']}"[:60], callback_data=f"grp_del_{g['id']}")])
+    if not groups:
+        lines.append("Групп пока нет.")
+    rows.append([InlineKeyboardButton(text="➕ Объединить учеников", callback_data="grp_new")])
+    kb = InlineKeyboardMarkup(inline_keyboard=rows)
+    text = "\n".join(lines)
+    if edit:
+        await target.edit_text(text, parse_mode="HTML", reply_markup=kb)
+    else:
+        await target.answer(text, parse_mode="HTML", reply_markup=kb)
+
+
+@dp.message(F.text == "👥 Пары и группы")
+@dp.message(Command("groups"))
+async def cmd_groups(msg: Message, state: FSMContext):
+    if not is_tutor(msg.from_user.id):
+        return
+    await state.clear()
+    await _groups_overview(msg)
+
+
+def _group_select_kb(students: list, selected: list) -> InlineKeyboardMarkup:
+    rows = [[InlineKeyboardButton(text=("✅ " if s["id"] in selected else "▫️ ") + s["name"],
+                                  callback_data=f"grp_t_{s['id']}")] for s in students]
+    rows.append([InlineKeyboardButton(text=f"Готово ({len(selected)})", callback_data="grp_done"),
+                 InlineKeyboardButton(text="✖️ Отмена", callback_data="grp_cancel")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@dp.callback_query(F.data == "grp_new")
+async def group_new(cb: CallbackQuery, state: FSMContext):
+    if not is_tutor(cb.from_user.id):
+        return await cb.answer()
+    free = [s for s in db.get_all_students() if not s.get("group_id")]
+    if len(free) < 2:
+        await cb.answer("Нужно минимум 2 ученика без группы", show_alert=True)
+        return
+    await state.set_state(GroupForm.select)
+    await state.update_data(grp_sel=[], grp_pool=[s["id"] for s in free])
+    await cb.message.edit_text("Отметьте учеников, которые занимаются вместе, и нажмите «Готово»:",
+                               reply_markup=_group_select_kb(free, []))
+    await cb.answer()
+
+
+@dp.callback_query(F.data.startswith("grp_t_"), GroupForm.select)
+async def group_toggle(cb: CallbackQuery, state: FSMContext):
+    sid = cb.data.replace("grp_t_", "")
+    data = await state.get_data()
+    sel = data.get("grp_sel", [])
+    sel = [x for x in sel if x != sid] if sid in sel else sel + [sid]
+    await state.update_data(grp_sel=sel)
+    pool = [s for s in db.get_all_students() if s["id"] in data.get("grp_pool", [])]
+    await cb.message.edit_reply_markup(reply_markup=_group_select_kb(pool, sel))
+    await cb.answer()
+
+
+@dp.callback_query(F.data == "grp_cancel")
+async def group_cancel(cb: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await _groups_overview(cb.message, edit=True)
+    await cb.answer("Отменено")
+
+
+@dp.callback_query(F.data == "grp_done", GroupForm.select)
+async def group_done(cb: CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    sel = data.get("grp_sel", [])
+    if len(sel) < 2:
+        return await cb.answer("Отметьте минимум двух учеников", show_alert=True)
+    members = [db.get_student(x) for x in sel]
+    scheds = {m["id"]: _day_times(m["id"]) for m in members}
+    distinct = {tuple(sorted(v.items())) for v in scheds.values() if v}
+    if len(distinct) <= 1:
+        src = next((sid for sid, v in scheds.items() if v), "none")
+        return await _create_group(cb, state, sel, src)
+    await state.set_state(GroupForm.source)
+    rows = [[InlineKeyboardButton(text=f"{m['name']}: {_sched_short(scheds[m['id']])}"[:64],
+                                  callback_data=f"grp_src_{m['id']}")] for m in members]
+    rows.append([InlineKeyboardButton(text="Не менять расписания", callback_data="grp_src_none")])
+    await cb.message.edit_text("У учеников разное расписание. Какое сделать общим для группы?",
+                               reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+    await cb.answer()
+
+
+@dp.callback_query(F.data.startswith("grp_src_"), GroupForm.source)
+async def group_source(cb: CallbackQuery, state: FSMContext):
+    sel = (await state.get_data()).get("grp_sel", [])
+    await _create_group(cb, state, sel, cb.data.replace("grp_src_", ""))
+
+
+async def _create_group(cb: CallbackQuery, state: FSMContext, member_ids: list, source_id: str):
+    await state.clear()
+    members = [db.get_student(x) for x in member_ids]
+    name = " + ".join(m["name"] for m in members)[:100]
+    try:
+        db.create_group(name, member_ids)
+        created, conflicts = 0, []
+        result = ""
+        if source_id != "none":
+            day_times = _day_times(source_id)
+            others = [m for m in members if m["id"] != source_id]
+            duration = logic.lesson_duration_min(db.get_tutor_store())
+            created, conflicts, removed = apply_schedule(others, day_times, duration, replace_old=True,
+                                                         group_ids=set(member_ids))
+            result = (f"\n📆 Общее расписание: {_sched_short(day_times)}"
+                      f"\n📅 Добавлено занятий: {created}" + (f", убрано старых: {removed}" if removed else ""))
+            if conflicts:
+                result += "\n⚠️ Не создано (время занято другим учеником):\n" + "\n".join(
+                    f"  {date_label(d)} {tm}" for d, tm, _ in conflicts[:10])
+    except Exception as e:
+        log.exception("create group failed")
+        await cb.message.edit_text(f"❌ Не удалось объединить: {h(str(e))}\n\n"
+                                   "Проверьте, что обновлённый schema.sql выполнен в Supabase.", parse_mode="HTML")
+        return await cb.answer()
+    await cb.message.edit_text(f"✅ Группа создана: <b>{h(name)}</b>{result}\n\n"
+                               "Теперь их занятия в одно время не считаются конфликтом, перенос и отмена "
+                               "применяются ко всей группе, а ссылка на Zoom приходит всем.", parse_mode="HTML")
+    await cb.answer()
+
+
+@dp.callback_query(F.data.startswith("grp_del_"))
+async def group_delete(cb: CallbackQuery):
+    if not is_tutor(cb.from_user.id):
+        return await cb.answer()
+    gid = cb.data.replace("grp_del_", "")
+    db.dissolve_group(gid)
+    await _groups_overview(cb.message, edit=True)
+    await cb.answer("Группа разъединена. Занятия и расписания учеников остались как были.", show_alert=True)
+
+
+# ── Zoom ──────────────────────────────────────────────────────────────────────
+
+
+@dp.message(F.text == "💻 Zoom")
+@dp.message(Command("zoom"))
+async def cmd_zoom(msg: Message, state: FSMContext):
+    if not is_tutor(msg.from_user.id):
+        return
+    await state.clear()
+    default = db.get_setting(db.ZOOM_DEFAULT_KEY)
+    groups = db.get_groups()
+    personal = [s for s in db.get_all_students() if s.get("zoom_link")]
+    lines = ["💻 <b>Ссылки на Zoom</b>\n",
+             f"Бот сам отправляет ссылку ученикам за {ZOOM_LEAD_MINUTES} мин до начала занятия "
+             "(и добавляет её в напоминание накануне).\n",
+             f"🌐 Общая ссылка: {h(default) if default else '— не задана'}"]
+    for g in groups:
+        lines.append(f"👥 {h(g['name'])}: {h(g['zoom_link']) if g.get('zoom_link') else 'общая'}")
+    for s in personal:
+        lines.append(f"👤 {h(s['name'])}: {h(s['zoom_link'])}")
+    lines.append("\nКакая ссылка у ученика: своя группы → личная → общая.")
+    rows = [[InlineKeyboardButton(text="🌐 Задать общую ссылку", callback_data="zm_t_d")]]
+    rows += [[InlineKeyboardButton(text=f"👥 {g['name']}"[:60], callback_data=f"zm_t_g_{g['id']}")] for g in groups]
+    rows.append([InlineKeyboardButton(text="👤 Личная ссылка ученика…", callback_data="zm_pick")])
+    await msg.answer("\n".join(lines), parse_mode="HTML", disable_web_page_preview=True,
+                     reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+
+
+@dp.callback_query(F.data == "zm_pick")
+async def zoom_pick(cb: CallbackQuery):
+    if not is_tutor(cb.from_user.id):
+        return await cb.answer()
+    rows = [[InlineKeyboardButton(text=s["name"], callback_data=f"zm_t_s_{s['id']}")]
+            for s in db.get_all_students() if not s.get("group_id")]
+    if not rows:
+        return await cb.answer("Все ученики в группах — задайте ссылку группе", show_alert=True)
+    await cb.message.edit_reply_markup(reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+    await cb.answer()
+
+
+@dp.callback_query(F.data.startswith("zm_t_"))
+async def zoom_target(cb: CallbackQuery, state: FSMContext):
+    if not is_tutor(cb.from_user.id):
+        return await cb.answer()
+    target = cb.data.replace("zm_t_", "")
+    if target == "d":
+        what = "общую ссылку (для всех, у кого нет своей)"
+    elif target.startswith("g_"):
+        g = db.get_group(target[2:])
+        what = f"ссылку для группы «{h(g['name']) if g else '?'}»"
+    else:
+        st = db.get_student(target[2:])
+        what = f"личную ссылку для {h(st['name']) if st else '?'}"
+    await state.set_state(ZoomForm.link)
+    await state.update_data(zoom_target=target)
+    await cb.message.answer(f"Отправьте {what}.\nНапример: https://us05web.zoom.us/j/1234567890?pwd=…\n\n"
+                            "Чтобы удалить ссылку — отправьте «-». Отмена — /cancel", parse_mode="HTML")
+    await cb.answer()
+
+
+@dp.message(ZoomForm.link)
+async def zoom_save(msg: Message, state: FSMContext):
+    text = (msg.text or "").strip()
+    if text.startswith("/"):
+        await state.clear()
+        return await msg.answer("Отменено.", reply_markup=tutor_kb())
+    if text == "-":
+        link = None
+    elif re.match(r"^https?://\S+$", text):
+        link = text
+    else:
+        return await msg.answer("Это не похоже на ссылку. Отправьте ссылку, начинающуюся с https://, или «-».")
+    target = (await state.get_data()).get("zoom_target", "d")
+    try:
+        if target == "d":
+            db.set_setting(db.ZOOM_DEFAULT_KEY, link)
+        elif target.startswith("g_"):
+            db.update_group(target[2:], {"zoom_link": link})
+        else:
+            db.update_student(target[2:], {"zoom_link": link})
+    except Exception as e:
+        log.exception("zoom save failed")
+        await state.clear()
+        return await msg.answer(f"❌ Не удалось сохранить: {e}\nПроверьте, что обновлённый schema.sql выполнен в Supabase.")
+    await state.clear()
+    await msg.answer("✅ Ссылка сохранена." if link else "✅ Ссылка удалена.", reply_markup=tutor_kb())
+
+
+_zoom_warned: set = set()
+
+
+async def send_zoom_links(now: datetime | None = None) -> int:
+    """Каждые 5 минут: ученикам, у кого занятие начнётся в ближайшие ZOOM_LEAD_MINUTES минут,
+    отправляется ссылка на Zoom (один раз на занятие)."""
+    sent = 0
+    try:
+        now = now or datetime.now(SEOUL)
+        sessions = db.get_sessions_for_zoom()
+        if not sessions:
+            return 0
+        default = db.get_setting(db.ZOOM_DEFAULT_KEY)
+        groups_by_id = {g["id"]: g for g in db.get_groups()}
+        for s in sessions:
+            tm = logic.normalize_time(s.get("time"))
+            student = s.get("students")
+            if not tm or not student or db.student_status(student) != "active":
+                continue
+            start = datetime.combine(to_date(s["date"]), datetime.strptime(tm, "%H:%M").time(), tzinfo=SEOUL)
+            minutes = (start - now).total_seconds() / 60
+            if not (-15 <= minutes <= ZOOM_LEAD_MINUTES):
+                continue
+            link = db.zoom_link_for(student, groups_by_id, default)
+            if not link:
+                if s["id"] not in _zoom_warned:
+                    _zoom_warned.add(s["id"])
+                    await notify_tutor(f"⚠️ Не задана ссылка на Zoom для {h(student['name'])} (занятие в {tm}). "
+                                       "Задайте её: 💻 Zoom")
+                continue
+            if student.get("telegram_id"):
+                lang = student.get("telegram_lang") or "ru"
+                ok = await safe_send(student["telegram_id"], L(lang,
+                    f"💻 Занятие начнётся в {tm}.\n\nСсылка на Zoom:\n{link}\n\nДо встречи! 🌿",
+                    f"💻 Your lesson starts at {tm}.\n\nZoom link:\n{link}\n\nSee you! 🌿"))
+                if not ok:
+                    continue            # попробуем ещё раз через 5 минут
+                sent += 1
+            db.mark_zoom_sent(s["id"])
+    except Exception:
+        log.exception("send_zoom_links failed")
+    if sent:
+        log.info("Zoom: отправлено ссылок: %s", sent)
+    return sent
+
 
 @dp.message(F.text == "📣 Рассылка")
 @dp.message(Command("remind"))
 async def cmd_remind(msg: Message, state: FSMContext):
-    if msg.from_user.id != TUTOR_ID: return
+    if not is_tutor(msg.from_user.id):
+        return
     kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="📚 Напомнить об уроке",  callback_data="remind_lesson")],
-        [InlineKeyboardButton(text="💳 Напомнить об оплате", callback_data="remind_payment")],
-        [InlineKeyboardButton(text="📚💳 Всем об уроке",     callback_data="remind_lesson_all")],
-        [InlineKeyboardButton(text="💳📢 Всем должникам",    callback_data="remind_payment_all")],
+        [InlineKeyboardButton(text="📚 Напомнить ученику об уроке", callback_data="remind_lesson")],
+        [InlineKeyboardButton(text="💳 Напомнить ученику об оплате", callback_data="remind_payment")],
+        [InlineKeyboardButton(text="📚 Всем, у кого урок сегодня/завтра", callback_data="remind_lesson_all")],
+        [InlineKeyboardButton(text="💳 Всем должникам", callback_data="remind_payment_all")],
     ])
     await msg.answer("📣 <b>Что напомнить?</b>", parse_mode="HTML", reply_markup=kb)
     await state.set_state(RemindForm.type_select)
 
+
 @dp.callback_query(RemindForm.type_select, F.data.startswith("remind_"))
 async def remind_type(cb: CallbackQuery, state: FSMContext):
     rtype = cb.data
-    if rtype == "remind_lesson_all":
-        await cb.message.edit_text("⏳ Отправляю напоминания об уроках...")
-        await send_lesson_reminders()
-        await cb.message.edit_text("✅ Напоминания отправлены!")
-        await state.clear(); await cb.answer(); return
-    if rtype == "remind_payment_all":
-        await cb.message.edit_text("⏳ Отправляю напоминания об оплате...")
-        await send_payment_reminders()
-        await cb.message.edit_text("✅ Напоминания об оплате отправлены!")
-        await state.clear(); await cb.answer(); return
-    students = db.get_all_students()
-    with_tg = [s for s in students if s.get("telegram_id")]
+    if rtype in ("remind_lesson_all", "remind_payment_all"):
+        await state.clear()
+        await cb.message.edit_text("⏳ Отправляю…")
+        n = await (send_lesson_reminders() if rtype == "remind_lesson_all" else send_payment_reminders())
+        await cb.message.edit_text(f"✅ Отправлено напоминаний: {n}")
+        return await cb.answer()
+    with_tg = [s for s in db.get_all_students() if s.get("telegram_id")]
     if not with_tg:
-        await cb.message.edit_text("Нет учеников с Telegram аккаунтом.")
-        await state.clear(); await cb.answer(); return
-    await state.update_data(rtype=rtype)
+        await state.clear()
+        await cb.message.edit_text("Нет учеников с привязанным Telegram.")
+        return await cb.answer()
+    debts = {s["id"]: s["debt"] for s in db.get_students_with_debt()} if rtype == "remind_payment" else {}
     buttons = []
     for s in with_tg:
         label = f"👤 {s['name']}"
         if rtype == "remind_payment":
-            debt = db.get_student_debt(s["id"])
-            label += f" — {f'{debt:,}'.replace(',', ' ')} ₩" if debt else " ✅"
+            label += f" — {fmt_krw(debts[s['id']])}" if s["id"] in debts else " ✅"
         buttons.append([InlineKeyboardButton(text=label, callback_data=f"rpick_{s['id']}")])
     buttons.append([InlineKeyboardButton(text="❌ Отмена", callback_data="remind_cancel")])
-    title = "📚 Кому напомнить об уроке?" if rtype=="remind_lesson" else "💳 Кому напомнить об оплате?"
-    await cb.message.edit_text(f"<b>{title}</b>", parse_mode="HTML",
-                               reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
+    await state.update_data(rtype=rtype)
+    await cb.message.edit_text("<b>📚 Кому напомнить об уроке?</b>" if rtype == "remind_lesson"
+                               else "<b>💳 Кому напомнить об оплате?</b>",
+                               parse_mode="HTML", reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
     await state.set_state(RemindForm.student_select)
     await cb.answer()
 
+
 @dp.callback_query(RemindForm.student_select, F.data == "remind_cancel")
 async def remind_cancel(cb: CallbackQuery, state: FSMContext):
-    await state.clear(); await cb.message.edit_text("Отменено."); await cb.answer()
+    await state.clear()
+    await cb.message.edit_text("Отменено.")
+    await cb.answer()
+
 
 @dp.callback_query(RemindForm.student_select, F.data.startswith("rpick_"))
 async def remind_send(cb: CallbackQuery, state: FSMContext):
-    student_id = cb.data.replace("rpick_","")
-    data = await state.get_data(); rtype = data.get("rtype")
-    student = next((s for s in db.get_all_students() if s["id"]==student_id), None)
+    rtype = (await state.get_data()).get("rtype")
+    await state.clear()
+    student = db.get_student(cb.data.replace("rpick_", ""))
     if not student or not student.get("telegram_id"):
-        await cb.answer("Нет Telegram", show_alert=True); await state.clear(); return
-    lang = student.get("telegram_lang","ru")
-
+        return await cb.answer("У ученика нет Telegram", show_alert=True)
+    lang = student.get("telegram_lang") or "ru"
     if rtype == "remind_lesson":
-        sessions = db.get_sessions_for_student(student_id)
-        today_str = today_seoul().isoformat()
-        upcoming = sorted([s for s in sessions if s["date"] >= today_str and not s["held"]], key=lambda s: s["date"])
+        upcoming = db.get_upcoming_sessions_for_student(student["id"])
         if not upcoming:
-            await cb.message.edit_text(f"😔 У {student['name']} нет предстоящих занятий.")
-            await state.clear(); await cb.answer(); return
-        next_s = upcoming[0]
-        d = date.fromisoformat(next_s["date"])
-        day_diff = get_day_diff(next_s["date"])
-        title = get_reminder_title(day_diff, lang)
-        if title is None:
-            await cb.message.edit_text(f"⚠️ Дата занятия уже прошла ({fmt_date(d)}).")
-            await state.clear(); await cb.answer(); return
-        date_fmt = fmt_date(d)
-        time_str = next_s.get("time","")
-        text = t(lang, "reminder_lesson", title=title, date=date_fmt, time=time_str)
-        await bot.send_message(student["telegram_id"], text)
-        await cb.message.edit_text(f"\u2705 Напоминание об уроке отправлено!\n\n\U0001f464 {student['name']}\n\U0001f4c5 {date_fmt} {time_str}")
-
-    elif rtype == "remind_payment":
-        debt = db.get_student_debt(student_id)
+            await cb.message.edit_text(f"😔 У {h(student['name'])} нет предстоящих занятий.", parse_mode="HTML")
+            return await cb.answer()
+        s = upcoming[0]
+        d = to_date(s["date"])
+        title = get_reminder_title((d - today_seoul()).days, lang)
+        ok = await safe_send(student["telegram_id"], t(lang, "reminder_lesson", title=title,
+                                                       date=date_label(d, lang), time=s.get("time") or ""))
+        await cb.message.edit_text(f"{'✅ Напоминание отправлено' if ok else '❌ Не удалось отправить'}\n\n"
+                                   f"👤 {student['name']}\n📅 {date_label(d)} {s.get('time') or ''}")
+    else:
+        debt = db.get_student_debt(student)
         if debt == 0:
             await cb.message.edit_text(f"✅ У {student['name']} нет долгов.")
-            await state.clear(); await cb.answer(); return
-        fmt = f"{debt:,}".replace(",", " ")
-        text = t(lang, "reminder_payment", amount=fmt)
-        await bot.send_message(student["telegram_id"], text)
-        await cb.message.edit_text(f"\u2705 Напоминание об оплате отправлено!\n\n\U0001f464 {student['name']}\n\U0001f4b3 {fmt} \u20a9")
+            return await cb.answer()
+        ok = await safe_send(student["telegram_id"], t(lang, "reminder_payment", amount=fmt_krw(debt)))
+        await cb.message.edit_text(f"{'✅ Напоминание об оплате отправлено' if ok else '❌ Не удалось отправить'}\n\n"
+                                   f"👤 {student['name']}\n💳 {fmt_krw(debt)}")
+    await cb.answer()
 
-    await state.clear(); await cb.answer()
 
 @dp.message(F.text == "❓ Помощь")
 @dp.message(Command("help"))
 async def cmd_help(msg: Message):
-    if msg.from_user.id == TUTOR_ID:
+    if is_tutor(msg.from_user.id):
         await msg.answer(
             "👩‍🏫 <b>Команды преподавателя:</b>\n\n"
-            "/schedule_set — расписание учеников\n"
-            "/remind — напоминания\n"
-            "/students — все ученики\n"
-            "/debtors — должники\n"
-            "/testremind — тест напоминаний об уроках\n"
-            "/testpayment — тест напоминаний об оплате",
-            parse_mode="HTML")
-    else:
-        lang = get_lang(msg.from_user)
-        student = db.get_student_by_telegram(msg.from_user.id)
-        if student:
-            lang = student.get("telegram_lang", lang)
-            pending = db.get_pending_application(msg.from_user.id)
-            await msg.answer(WELCOME_TEXT[lang], reply_markup=student_kb(lang, has_pending=bool(pending)))
-        else:
-            await msg.answer(WELCOME_TEXT[lang], reply_markup=new_user_kb(lang))
+            "📋 Заявки — новые ученики и запросы на занятия\n"
+            "📅 Расписание (/schedule_set) — занятия недели, постоянное расписание\n"
+            "💸 Должники (/debtors), 👥 Ученики (/students)\n"
+            "📣 Рассылка (/remind) — напоминания об уроках и оплате\n"
+            "👥 Пары и группы (/groups) — ученики, которые занимаются вместе\n"
+            f"💻 Zoom (/zoom) — ссылки; бот сам отправит её за {ZOOM_LEAD_MINUTES} мин до урока\n"
+            "/cancel_session — отменить занятие ученика\n"
+            "/cancel_app — отменить заявку\n\n"
+            "Свободные окна для записи берутся со страницы «Расписание» веб-панели: "
+            "рабочие/выходные дни и слоты, отмеченные «Занята», ученикам не предлагаются.",
+            parse_mode="HTML", reply_markup=tutor_kb())
+        return
+    lang, kb = menu_for(msg.from_user)
+    await msg.answer(WELCOME_TEXT[lang], reply_markup=kb)
+
 
 @dp.message(Command("testremind"))
 async def cmd_testremind(msg: Message):
-    if msg.from_user.id != TUTOR_ID: return
-    await send_lesson_reminders()
-    await msg.answer("✅ Напоминания об уроках отправлены!")
+    if is_tutor(msg.from_user.id):
+        await msg.answer(f"✅ Напоминаний об уроках отправлено: {await send_lesson_reminders()}")
+
 
 @dp.message(Command("testpayment"))
 async def cmd_testpayment(msg: Message):
-    if msg.from_user.id != TUTOR_ID: return
-    await send_payment_reminders()
-    await msg.answer("✅ Напоминания об оплате отправлены!")
+    if is_tutor(msg.from_user.id):
+        await msg.answer(f"✅ Напоминаний об оплате отправлено: {await send_payment_reminders()}")
+
 
 @dp.message(Command("cancel_app"))
 async def cmd_cancel_app(msg: Message):
-    if msg.from_user.id != TUTOR_ID: return
+    if not is_tutor(msg.from_user.id):
+        return
     apps = db.get_new_applications()
     if not apps:
-        await msg.answer("📭 Нет активных заявок."); return
-    buttons = []
-    for app in apps:
-        freq = {"2x":"2×/нед","3x":"3×/нед"}.get(app.get("frequency",""),"")
-        buttons.append([InlineKeyboardButton(
-            text=f"🚫 {app['name']}", callback_data=f"cancelapp_{app['id']}_{app['telegram_id']}_{app.get('lang','ru')}")])
+        await msg.answer("📭 Нет активных заявок.")
+        return
+    buttons = [[InlineKeyboardButton(text=f"🚫 {a['name']}", callback_data=f"cancelapp_{a['id']}")] for a in apps]
     buttons.append([InlineKeyboardButton(text="❌ Закрыть", callback_data="cancelapp_close")])
     await msg.answer("📋 <b>Отменить заявку:</b>", parse_mode="HTML",
                      reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
 
+
 @dp.callback_query(F.data.startswith("cancelapp_"))
 async def do_cancel_app(cb: CallbackQuery):
-    if cb.from_user.id != TUTOR_ID: return
+    if not is_tutor(cb.from_user.id):
+        return await cb.answer()
     if cb.data == "cancelapp_close":
-        await cb.message.edit_text("Закрыто."); await cb.answer(); return
-    parts = cb.data.split("_", 3)
-    _, app_id, tg_id, lang = parts
-    db.update_application(app_id, "cancelled")
-    try:
-        await bot.send_message(int(tg_id),
-            "😔 К сожалению, ваша заявка была отменена." if lang=="ru"
-            else "😔 Unfortunately, your application was cancelled.",
-            reply_markup=new_user_kb(lang))
-    except Exception: pass
-    await cb.message.edit_text("✅ Заявка отменена.")
+        await cb.message.edit_text("Закрыто.")
+        return await cb.answer()
+    app = db.get_application(cb.data.split("_")[1])
+    if not app:
+        return await cb.answer("Заявка не найдена", show_alert=True)
+    db.update_application(app["id"], "cancelled")
+    lang = app.get("lang") or "ru"
+    await safe_send(app["telegram_id"], L(lang, "😔 К сожалению, ваша заявка была отменена.",
+                                          "😔 Unfortunately, your application was cancelled."))
+    await mark_request_done(cb, app["id"], f"🚫 Заявка {h(app['name'])} отменена.")
     await cb.answer()
 
-
-# ── Перенос занятия ───────────────────────────────────────────────────────────
-
-@dp.message(F.text.in_({"🔄 Перенести занятие", "🔄 Reschedule lesson"}))
-@dp.message(Command("reschedule"))
 # ── Отмена занятия преподавателем ─────────────────────────────────────────────
+
 
 @dp.message(Command("cancel_session"))
 async def cmd_cancel_session(msg: Message):
-    if msg.from_user.id != TUTOR_ID: return
+    if not is_tutor(msg.from_user.id):
+        return
     students = db.get_all_students()
-    buttons = [[InlineKeyboardButton(text=f"👤 {s['name']}", callback_data=f"csess_{s['id']}")]
-               for s in students]
+    buttons = [[InlineKeyboardButton(text=f"👤 {s['name']}", callback_data=f"csess_{s['id']}")] for s in students]
     buttons.append([InlineKeyboardButton(text="❌ Закрыть", callback_data="csess_close")])
-    await msg.answer("🚫 <b>Отменить занятие — выбери ученика:</b>",
-                     parse_mode="HTML", reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
+    await msg.answer("🚫 <b>Отменить занятие — выбери ученика:</b>", parse_mode="HTML",
+                     reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
+
 
 @dp.callback_query(F.data.startswith("csess_"))
 async def cancel_session_student(cb: CallbackQuery):
-    if cb.from_user.id != TUTOR_ID: return
+    if not is_tutor(cb.from_user.id):
+        return await cb.answer()
     if cb.data == "csess_close":
-        await cb.message.edit_text("Закрыто."); await cb.answer(); return
-    student_id = cb.data.replace("csess_", "")
-    today_str = today_seoul().isoformat()
-    try:
-        sessions = db.get_active_sessions_for_student(student_id)
-    except Exception:
-        sessions = db.get_sessions_for_student(student_id)
-    upcoming = sorted([s for s in sessions if s["date"] >= today_str], key=lambda s: s["date"])
+        await cb.message.edit_text("Закрыто.")
+        return await cb.answer()
+    student = db.get_student(cb.data.replace("csess_", ""))
+    upcoming = db.get_upcoming_sessions_for_student(student["id"]) if student else []
     if not upcoming:
-        await cb.answer("Нет предстоящих занятий", show_alert=True); return
-    all_students = db.get_all_students()
-    student = next((s for s in all_students if s["id"] == student_id), None)
-    days_ru = ["Пн","Вт","Ср","Чт","Пт","Сб","Вс"]
-    buttons = []
-    for s in upcoming[:5]:
-        d = date.fromisoformat(s["date"])
-        label = f"📅 {days_ru[d.weekday()]}, {fmt_date(d)} {s.get('time','')}"
-        buttons.append([InlineKeyboardButton(text=label, callback_data=f"dosess_{s['id']}")])
+        return await cb.answer("Нет предстоящих занятий", show_alert=True)
+    buttons = [[InlineKeyboardButton(text=f"📅 {date_label(to_date(s['date']))} {s.get('time') or ''}",
+                                     callback_data=f"dosess_{s['id']}")] for s in upcoming[:8]]
     buttons.append([InlineKeyboardButton(text="❌ Закрыть", callback_data="csess_close")])
-    await cb.message.edit_text(
-        f"🚫 Отменить занятие — {student['name'] if student else ''}:",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
+    await cb.message.edit_text(f"🚫 Отменить занятие — {student['name']}:",
+                               reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
     await cb.answer()
+
 
 @dp.callback_query(F.data.startswith("dosess_"))
 async def do_cancel_session(cb: CallbackQuery):
-    if cb.from_user.id != TUTOR_ID: return
+    if not is_tutor(cb.from_user.id):
+        return await cb.answer()
     session_id = cb.data.replace("dosess_", "")
+    s = db.get_session(session_id)
+    if not s:
+        return await cb.answer("Занятие не найдено", show_alert=True)
     result = db.cancel_lesson_atomic(session_id, reason="cancelled_by_tutor")
-    if result.get("ok"):
-        # Находим занятие чтобы уведомить ученика
-        all_students = db.get_all_students()
-        try:
-            sessions_today = db.get_all_sessions_raw()
-            s = next((x for x in sessions_today if x["id"] == session_id), None)
-            if s:
-                student = next((st for st in all_students if st["id"] == s["student_id"]), None)
-                if student and student.get("telegram_id"):
-                    lang = student.get("telegram_lang","ru")
-                    d = date.fromisoformat(s["date"])
-                    days_ru = ["Пн","Вт","Ср","Чт","Пт","Сб","Вс"]
-                    date_fmt = f"{days_ru[d.weekday()]}, {fmt_date(d)}"
-                    await bot.send_message(student["telegram_id"],
-                        f"😔 Занятие {date_fmt} {s.get('time','')} было отменено преподавателем.\nС вами свяжутся для согласования нового времени."
-                        if lang=="ru" else
-                        f"😔 Lesson on {date_fmt} {s.get('time','')} was cancelled by the teacher.\nYou will be contacted to arrange a new time.")
-        except Exception as e:
-            log.warning(f"cancel session notify error: {e}")
-        await cb.message.edit_text("✅ Занятие отменено. Ученик уведомлён.")
-    else:
-        await cb.message.edit_text(f"❌ Не удалось отменить: {result.get('reason','')}")
+    if not result.get("ok"):
+        await cb.message.edit_text(f"❌ Не удалось отменить: {result.get('reason', '')}")
+        return await cb.answer()
+    group = [x for x in lesson_sessions(s) if x["id"] != session_id]   # общее занятие пары — отменяем у всех
+    for x in group:
+        db.cancel_lesson_atomic(x["id"], reason="cancelled_by_tutor")
+    notified, names = 0, []
+    for x in [s] + group:
+        student = db.get_student(x["student_id"])
+        if not student:
+            continue
+        names.append(student["name"])
+        if student.get("telegram_id"):
+            lang = student.get("telegram_lang") or "ru"
+            when = f"{date_label(to_date(x['date']), lang)} {x.get('time') or ''}".strip()
+            if await safe_send(student["telegram_id"], L(lang,
+                    f"😔 Занятие {when} отменено преподавателем.\nС вами свяжутся для согласования нового времени.",
+                    f"😔 Your lesson on {when} was cancelled by the teacher.\nYou will be contacted to arrange a new time.")):
+                notified += 1
+    await cb.message.edit_text(f"✅ Занятие отменено: {', '.join(names)}.\nУведомлено в Telegram: {notified} из {len(names)}.")
     await cb.answer()
 
+# ── Автоматические задачи ─────────────────────────────────────────────────────
 
-# ── Генерация занятий ─────────────────────────────────────────────────────────
 
-def generate_sessions_with_time(student_id: str, day_times: dict, year: int, month: int) -> list:
-    sessions = []
-    _, last_day = cal.monthrange(year, month)
-    today = today_seoul()
-    for day in range(1, last_day + 1):
-        d = date(year, month, day)
-        dow = str(d.weekday())
-        if dow in day_times and d >= today:
-            sessions.append({
-                "id": str(uuid.uuid4()), "student_id": student_id,
-                "date": d.isoformat(), "time": day_times[dow],
-                "held": False, "paid": False,
-            })
-    return sessions
-
-def generate_sessions(student_id: str, day_indices: list, time_str: str, year: int, month: int) -> list:
-    sessions = []
-    _, last_day = cal.monthrange(year, month)
-    today = today_seoul()
-    for day in range(1, last_day + 1):
-        d = date(year, month, day)
-        if d.weekday() in day_indices and d >= today:
-            sessions.append({
-                "id": str(uuid.uuid4()), "student_id": student_id,
-                "date": d.isoformat(), "time": time_str, "held": False, "paid": False,
-            })
-    return sessions
-
-# ── Напоминания ───────────────────────────────────────────────────────────────
-
-async def send_lesson_reminders():
-    log.info("Напоминания о занятиях...")
-    sessions = db.get_upcoming_sessions(days_ahead=1)
-    for s in sessions:
+async def send_lesson_reminders() -> int:
+    log.info("Напоминания о занятиях…")
+    sent = 0
+    default_zoom = db.get_setting(db.ZOOM_DEFAULT_KEY)
+    groups_by_id = {g["id"]: g for g in db.get_groups()}
+    for s in db.get_sessions_for_reminders():
         student = s.get("students")
-        if not student or not student.get("telegram_id"): continue
-        lang = student.get("telegram_lang","ru")
-        day_diff = get_day_diff(s["date"])
-        title = get_reminder_title(day_diff, lang)
-        if title is None: continue
-        d = date.fromisoformat(s["date"])
-        date_fmt = fmt_date(d)
-        time_str = s.get("time","")
-        try:
-            await bot.send_message(student["telegram_id"],
-                                   t(lang, "reminder_lesson", title=title, date=date_fmt, time=time_str))
-        except Exception as e:
-            log.warning(f"Ошибка напоминания {student['name']}: {e}")
+        if not student or not student.get("telegram_id") or db.student_status(student) != "active":
+            continue
+        lang = student.get("telegram_lang") or "ru"
+        d = to_date(s["date"])
+        title = get_reminder_title((d - today_seoul()).days, lang)
+        if not title:
+            continue
+        text = t(lang, "reminder_lesson", title=title, date=date_label(d, lang), time=s.get("time") or "")
+        link = db.zoom_link_for(student, groups_by_id, default_zoom)
+        if link:
+            text += f"\n\n💻 Zoom: {link}"
+        if await safe_send(student["telegram_id"], text):
+            sent += 1
+    return sent
 
-async def send_payment_reminders():
-    log.info("Напоминания об оплате...")
+
+async def send_payment_reminders() -> int:
+    log.info("Напоминания об оплате…")
+    sent = 0
     for s in db.get_students_with_debt():
-        if not s.get("telegram_id"): continue
-        lang = s.get("telegram_lang","ru")
-        fmt = f"{s['debt']:,}".replace(",", " ")
-        try:
-            await bot.send_message(s["telegram_id"], t(lang, "reminder_payment", amount=fmt))
-        except Exception as e:
-            log.warning(f"Ошибка оплаты {s['name']}: {e}")
+        if s.get("telegram_id") and await safe_send(
+                s["telegram_id"], t(s.get("telegram_lang") or "ru", "reminder_payment", amount=fmt_krw(s["debt"]))):
+            sent += 1
+    return sent
 
-# ── Любое сообщение → показываем меню ────────────────────────────────────────
 
-@dp.message(F.text)
+async def extend_schedules() -> None:
+    """Каждый день продлевает постоянное расписание учеников на SCHEDULE_HORIZON_DAYS вперёд.
+    (Раньше занятия создавались только на текущий месяц, и расписание «заканчивалось».)"""
+    try:
+        by_student: dict[str, dict] = {}
+        for r in db.get_all_schedules():
+            tm = logic.normalize_time(r.get("time"))
+            if tm:
+                by_student.setdefault(r["student_id"], {})[str(int(r["dow"]))] = tm
+        if not by_student:
+            return
+        duration = logic.lesson_duration_min(db.get_tutor_store())
+        today = today_seoul()
+        students = db.get_all_students()
+        names = {s["id"]: s["name"] for s in students if db.student_status(s) == "active"}
+        group_of = {s["id"]: s.get("group_id") for s in students}
+        total, problems = 0, []
+        for sid, day_times in by_student.items():
+            if sid not in names:
+                continue
+            mates = {x for x, g in group_of.items() if g and g == group_of.get(sid)}
+            created, conflicts = db.fill_schedule_sessions(sid, day_times, today,
+                                                           today + timedelta(days=SCHEDULE_HORIZON_DAYS), duration,
+                                                           ignore_ids=mates)
+            total += created
+            problems += [f"  {h(names[sid])}: {date_label(d)} {tm} (занято: {h(names.get(o, '?'))})"
+                         for d, tm, o in conflicts]
+        log.info("extend_schedules: создано %s занятий, конфликтов %s", total, len(problems))
+        if problems:
+            await notify_tutor("⚠️ <b>Не удалось создать занятия по расписанию — время занято:</b>\n" + "\n".join(problems[:30]))
+    except Exception:
+        log.exception("extend_schedules failed")
+
+# ── Любое другое сообщение → меню ─────────────────────────────────────────────
+
+
+@dp.message()
 async def handle_any_message(msg: Message, state: FSMContext):
-    if msg.from_user.id == TUTOR_ID: return
-    current = await state.get_state()
-    if current is not None: return
-    lang = get_lang(msg.from_user)
-    student = db.get_student_by_telegram(msg.from_user.id)
-    if student:
-        lang = student.get("telegram_lang", lang)
-        pending = db.get_pending_application(msg.from_user.id)
-        await msg.answer("Выберите действие 👇" if lang=="ru" else "Choose an action 👇",
-                         reply_markup=student_kb(lang, has_pending=bool(pending)))
-    elif db.get_pending_application(msg.from_user.id):
-        pending = db.get_pending_application(msg.from_user.id)
-        await msg.answer("⏳ Ваша заявка на рассмотрении." if lang=="ru" else "⏳ Your application is pending.",
-                         reply_markup=new_user_kb(lang))
+    if is_tutor(msg.from_user.id) or await state.get_state() is not None:
+        return
+    lang, kb = menu_for(msg.from_user)
+    if db.get_pending_application(msg.from_user.id) and not db.get_student_by_telegram(msg.from_user.id):
+        await msg.answer(L(lang, "⏳ Ваша заявка на рассмотрении. Если хотите что-то уточнить — «💬 Связаться с преподавателем».",
+                           "⏳ Your application is being reviewed. To ask something, use «💬 Contact teacher»."), reply_markup=kb)
     else:
-        await msg.answer(WELCOME_TEXT[lang], reply_markup=new_user_kb(lang))
+        await msg.answer(L(lang, "Выберите действие в меню 👇", "Choose an action from the menu 👇"), reply_markup=kb)
 
 # ── Запуск ────────────────────────────────────────────────────────────────────
+
 
 async def main():
     scheduler = AsyncIOScheduler(timezone="Asia/Seoul")
     scheduler.add_job(send_lesson_reminders, "cron", hour=10, minute=0)
     scheduler.add_job(send_payment_reminders, "cron", day_of_week="mon", hour=10, minute=0)
+    scheduler.add_job(extend_schedules, "cron", hour=3, minute=0)
+    scheduler.add_job(send_zoom_links, "cron", minute="*/5")
     scheduler.start()
+    await extend_schedules()
     log.info("Бот запущен!")
-    try:
-        await bot.send_message(TUTOR_ID, "🤖 Бот запущен!", reply_markup=tutor_kb())
-    except Exception: pass
+    if TUTOR_ID:
+        await safe_send(TUTOR_ID, "🤖 Бот запущен!", reply_markup=tutor_kb())
+    await bot.delete_webhook(drop_pending_updates=False)
     await dp.start_polling(bot)
+
 
 if __name__ == "__main__":
     asyncio.run(main())

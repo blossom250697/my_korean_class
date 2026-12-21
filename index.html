@@ -208,11 +208,43 @@ function makeClient(url, anonKey) {
     update: (table, data, id) => req('PATCH', `${table}?id=eq.${id}`, data),
     upsert: (table, data, constraint) => req('POST', table, data, {'Prefer': `resolution=merge-duplicates,return=representation`}),
     delete: (table, col, val) => req('DELETE', `${table}?${col}=eq.${encodeURIComponent(val)}`),
+    rpc: (fn, args) => req('POST', `rpc/${fn}`, args),
   };
 }
 
 let _sb = null;
 const getSB = () => { if (!_sb) { const c=getConfig(); if (!c) throw new Error('No config'); _sb=makeClient(c.url, c.key); } return _sb; };
+
+// ── Настройки страницы «Расписание» хранятся в Supabase (таблица app_settings) ──
+// Раньше они жили только в localStorage этого браузера: бот их не видел и предлагал
+// ученикам любое время, а на другом устройстве расписание было пустым.
+const REMOTE = {};                 // кеш app_settings: key → value
+const remoteTimers = {};
+const saveRemote = (k, v) => {
+  clearTimeout(remoteTimers[k]);
+  remoteTimers[k] = setTimeout(() => {
+    try { getSB().upsert('app_settings', {key:k, value:v, updated_at:new Date().toISOString()})
+            .catch(e => console.error('Не удалось сохранить настройку', k, e)); }
+    catch(e) { console.error(e); }
+  }, 400);
+};
+async function loadRemoteSettings(sb) {
+  try {
+    const rows = await sb.select('app_settings', 'key,value', '&key=like.kt_s3_*', 'key');
+    rows.forEach(r => { REMOTE[r.key] = r.value; });
+    // Однократный перенос: всё, что есть только в этом браузере, отправляем в базу
+    const toUpload = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k && k.startsWith('kt_s3_') && !(k in REMOTE)) {
+        try { const v = JSON.parse(localStorage.getItem(k)); REMOTE[k] = v; toUpload.push({key:k, value:v}); } catch {}
+      }
+    }
+    if (toUpload.length) await sb.upsert('app_settings', toUpload);
+  } catch(e) {
+    console.warn('Таблица app_settings недоступна — запустите schema.sql. Расписание сохраняется только в браузере.', e);
+  }
+}
 
 // ── Тарифы и расчёты ─────────────────────────────────────────────────────────
 const MONTHLY_RATES = {'2x':300000,'3x':450000};
@@ -222,13 +254,32 @@ const WDAYS  = ['Пн','Вт','Ср','Чт','Пт','Сб','Вс'];
 const fmt  = n => new Intl.NumberFormat('ko-KR').format(n)+' ₩';
 const sRate = f => MONTHLY_RATES[f] / (f==='2x'?8:12);
 const hRate = f => sRate(f)/3;
-const genId = () => crypto.randomUUID();
+// crypto.randomUUID есть только на https/localhost — на обычном http нужен запасной вариант
+const genId = () => (window.crypto && crypto.randomUUID) ? crypto.randomUUID()
+  : '10000000-1000-4000-8000-100000000000'.replace(/[018]/g, c => (c ^ (crypto.getRandomValues(new Uint8Array(1))[0] & 15) >> c / 4).toString(16));
 const pad   = n => String(n).padStart(2,'0');
 const dKey  = d => `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}`;
 const mLabel = (y,m) => `${MONTHS[m-1]} ${y}`;
+// Даты занятий — строки 'YYYY-MM-DD'. new Date('YYYY-MM-DD') считается в UTC и
+// в некоторых часовых поясах «съезжает» на предыдущий день/месяц, поэтому режем строку.
+const sY = d => +String(d).slice(0,4);
+const sM = d => +String(d).slice(5,7);
+const dowOf = ds => { const [y,m,d]=String(ds).slice(0,10).split('-').map(Number); return (new Date(y,m-1,d).getDay()+6)%7; };
+const normT = t => { const m=String(t||'').match(/^(\d{1,2}):(\d{2})/); return m?`${pad(+m[1])}:${m[2]}`:''; };
+const schedText = rows => rows.length ? [...rows].sort((a,b)=>a.dow-b.dow).map(r=>`${WDAYS[r.dow]} ${normT(r.time)}`).join(', ') : 'нет расписания';
+// Занятия учеников группы в ту же дату и время — одно общее занятие
+const STATUSES = {active:{label:'Активен',icon:'🟢',color:'#2B8A3E',bg:'#EBFBEE'},
+                  waiting:{label:'Ожидает',icon:'🟡',color:'#B7791F',bg:'#FFF9DB'},
+                  paused:{label:'Приостановлен',icon:'⏸️',color:'#868E96',bg:'#F1F3F5'}};
+const stStatus = s => STATUSES[s?.status] ? s.status : 'active';
+const groupMates = (student, students) => student?.group_id ? students.filter(x=>x.group_id===student.group_id&&x.id!==student.id) : [];
+const todayKey = () => new Date().toLocaleDateString('en-CA',{timeZone:'Asia/Seoul'});
+// Отменённые и перенесённые занятия не показываются и не учитываются
+const isActive = s => !['cancelled','rescheduled'].includes(s.status||'scheduled');
 
+// Тот же алгоритм, что logic.calc_debt() в боте.
 function calcDebt(student, sessions, payments, studentPayments=[]) {
-  const sorted = [...sessions].filter(s=>s.student_id===student.id).sort((a,b)=>a.date.localeCompare(b.date));
+  const sorted = [...sessions].filter(s=>s.student_id===student.id).sort((a,b)=>String(a.date).localeCompare(String(b.date)));
   const freeCount = student.has_free ? (student.free_count||0) : 0;
   let debtAmount=0; const debtMonths=new Set();
   if (student.payment_type==='monthly') {
@@ -236,8 +287,8 @@ function calcDebt(student, sessions, payments, studentPayments=[]) {
     for (const s of sorted) {
       if (!s.held) continue; heldIdx++;
       if (heldIdx<=freeCount) continue;
-      const d=new Date(s.date), key=`${d.getFullYear()}-${d.getMonth()+1}`;
-      heldByMonth[key]={year:d.getFullYear(),month:d.getMonth()+1};
+      const key=`${sY(s.date)}-${sM(s.date)}`;
+      heldByMonth[key]={year:sY(s.date),month:sM(s.date)};
     }
     for (const key of Object.keys(heldByMonth)) {
       const {year,month}=heldByMonth[key];
@@ -249,11 +300,13 @@ function calcDebt(student, sessions, payments, studentPayments=[]) {
     for (const s of sorted) {
       if (!s.held) continue; heldIdx++;
       if (heldIdx<=freeCount||s.paid) continue;
-      debtAmount+=rate; const d=new Date(s.date); debtMonths.add(`${d.getFullYear()}-${d.getMonth()+1}`);
+      debtAmount+=rate; debtMonths.add(`${sY(s.date)}-${sM(s.date)}`);
     }
   }
   const paid=(studentPayments||[]).filter(p=>p.student_id===student.id).reduce((s,p)=>s+(+p.amount),0);
-  debtAmount=Math.max(0,debtAmount-paid);
+  // Помесячным ученикам платёж сразу отмечает месяц оплаченным — второй раз его не вычитаем
+  // (раньше платёж за январь гасил ещё и долг за февраль).
+  if (student.payment_type!=='monthly') debtAmount=Math.max(0,debtAmount-paid);
   return {debtAmount,debtMonths:Array.from(debtMonths),totalPaid:paid};
 }
 
@@ -265,7 +318,13 @@ function DataProvider({children}) {
   const [sessions, setSessions] = useState([]);
   const [payments, setPayments] = useState([]);
   const [studentPayments, setStudentPayments] = useState([]);
+  const [groups, setGroups] = useState([]);
+  const [schedules, setSchedules] = useState([]);       // постоянное расписание учеников (student_schedule)
+  const [zoomDefault, setZoomDefault] = useState('');
+  const [groupsReady, setGroupsReady] = useState(true);  // false — в Supabase не выполнен новый schema.sql
   const [loading,  setLoading]  = useState(true);
+  const [ready,    setReady]    = useState(false);
+  const [loadError, setLoadError] = useState(null);
   const [sync,     setSync]     = useState(null); // null|'saving'|'ok'|'err'
   const syncTimer = useRef(null);
 
@@ -284,10 +343,19 @@ function DataProvider({children}) {
         sb.select('sessions'),
         sb.select('monthly_payments'),
         sb.select('payments','*','','created_at').catch(()=>[]),
+        loadRemoteSettings(sb),
       ]);
       setStudents(s||[]); setSessions(ses||[]); setPayments(p||[]); setStudentPayments(sp||[]);
-    } catch(e) { console.error(e); }
-    setLoading(false);
+      const [g, sch, zs] = await Promise.all([
+        sb.select('student_groups','*','','name').catch(()=>null),
+        sb.select('student_schedule','*','','dow').catch(()=>[]),
+        sb.select('app_settings','key,value','&key=eq.bot_zoom_link','key').catch(()=>[]),
+      ]);
+      setGroupsReady(g!==null); setGroups(g||[]); setSchedules(sch||[]);
+      setZoomDefault((zs&&zs[0]&&typeof zs[0].value==='string')?zs[0].value:'');
+      setLoadError(null);
+    } catch(e) { console.error(e); setLoadError(e.message||String(e)); }
+    setLoading(false); setReady(true);
   }, []);
 
   useEffect(()=>{ loadAll(); }, [loadAll]);
@@ -301,7 +369,7 @@ function DataProvider({children}) {
   // Платежи
   const addPayment = (studentId, amount, note, monthStr) => withSync(async () => {
     const sb=getSB();
-    const row={id:genId(),student_id:studentId,amount:+amount,note:note||''};
+    const row={id:genId(),student_id:studentId,amount:+amount,note:note||'',period:monthStr||null,created_at:new Date().toISOString()};
     await sb.insert('payments',row);
     setStudentPayments(p=>[...p,row]);
     // Для помесячной оплаты — отмечаем месяц как оплаченный
@@ -345,28 +413,47 @@ function DataProvider({children}) {
   });
   const deleteStudent = (id) => withSync(async () => {
     const sb=getSB();
-    await sb.delete('sessions','student_id',id);
-    await sb.delete('monthly_payments','student_id',id);
+    for (const t of ['sessions','monthly_payments','payments','student_schedule'])
+      await sb.delete(t,'student_id',id).catch(e=>console.warn(t,e));
     await sb.delete('students','id',id);
     setStudents(p=>p.filter(s=>s.id!==id));
     setSessions(p=>p.filter(s=>s.student_id!==id));
     setPayments(p=>p.filter(p=>p.student_id!==id));
+    setStudentPayments(p=>p.filter(p=>p.student_id!==id));
   });
 
   // Занятия
-  const addSession = (studentId, date, time='') => withSync(async () => {
-    if (sessions.find(s=>s.student_id===studentId&&s.date===date)) return;
-    const sb=getSB(), row={id:genId(),student_id:studentId,date,time,held:false,paid:false};
-    await sb.insert('sessions',row);
-    setSessions(p=>[...p,row]);
+  // withMates — также ученикам той же группы (общее занятие)
+  const addSession = (studentId, date, time='', withMates=false) => withSync(async () => {
+    const st = students.find(x=>x.id===studentId);
+    const ids = [studentId, ...(withMates?groupMates(st,students).map(x=>x.id):[])];
+    const sb=getSB(), rows=[];
+    for (const id of ids) {
+      if (sessions.find(s=>s.student_id===id&&s.date===date&&(s.time||'')===(time||'')&&isActive(s))) continue;
+      const row={id:genId(),student_id:id,date,time,held:false,paid:false,status:'scheduled'};
+      await sb.insert('sessions',row); rows.push(row);
+    }
+    setSessions(p=>[...p,...rows]);
   });
   const updateSessionTime = (id, time) => withSync(async () => {
-    const sb=getSB(); await sb.update('sessions',{time},id);
-    setSessions(p=>p.map(s=>s.id===id?{...s,time}:s));
+    const sb=getSB(), cur=sessions.find(s=>s.id===id);
+    const ids=[id, ...(cur?jointSessions(cur).map(x=>x.id):[])];
+    for (const x of ids) await sb.update('sessions',{time},x);
+    setSessions(p=>p.map(s=>ids.includes(s.id)?{...s,time}:s));
   });
+  // Будущее занятие не удаляем, а отменяем: иначе бот снова создаст его
+  // по постоянному расписанию ученика. Прошедшие (ошибочные) — удаляем.
   const removeSession = (id) => withSync(async () => {
-    const sb=getSB(); await sb.delete('sessions','id',id);
-    setSessions(p=>p.filter(s=>s.id!==id));
+    const sb=getSB(), cur=sessions.find(s=>s.id===id);
+    if (cur && String(cur.date) >= todayKey() && !cur.held) {
+      const patch={status:'cancelled',cancelled_at:new Date().toISOString(),reschedule_reason:'removed_in_web'};
+      const ids=[id, ...jointSessions(cur).map(x=>x.id)];      // у пары отменяется общее занятие
+      for (const x of ids) await sb.update('sessions',patch,x);
+      setSessions(p=>p.map(s=>ids.includes(s.id)?{...s,...patch}:s));
+    } else {
+      await sb.delete('sessions','id',id);
+      setSessions(p=>p.filter(s=>s.id!==id));
+    }
   });
   const toggleSession = (id, field) => withSync(async () => {
     const sb=getSB(), cur=sessions.find(s=>s.id===id);
@@ -374,6 +461,96 @@ function DataProvider({children}) {
     const val=!cur[field]; await sb.update('sessions',{[field]:val},id);
     setSessions(p=>p.map(s=>s.id===id?{...s,[field]:val}:s));
   });
+
+  // Статус ученика (те же правила, что в боте):
+  // ожидает/приостановлен — будущие занятия убираются, расписание сохраняется;
+  // снова активен — занятия по расписанию создаются на 35 дней вперёд (с проверкой занятости).
+  const setStudentStatus = (id, status) => withSync(async () => {
+    const sb=getSB(), today=todayKey();
+    const patch={status,status_changed_at:new Date().toISOString()};
+    await sb.update('students',patch,id);
+    setStudents(p=>p.map(x=>x.id===id?{...x,...patch}:x));
+    if (status!=='active') {
+      const gone=sessions.filter(x=>x.student_id===id&&String(x.date)>=today&&!x.held&&(x.status||'scheduled')==='scheduled');
+      for (const x of gone) await sb.delete('sessions','id',x.id);
+      const ids=new Set(gone.map(x=>x.id));
+      setSessions(p=>p.filter(x=>!ids.has(x.id)));
+      return;
+    }
+    const sch=schedules.filter(r=>r.student_id===id);
+    if (!sch.length) return;
+    const dur=Math.round(((REMOTE['kt_s3_settings']||{}).lessonDuration||3)*60);
+    const own=new Set(sessions.filter(x=>x.student_id===id).map(x=>String(x.date)));
+    const added=[];
+    for (let i=0;i<=35;i++) {
+      const [y,m,d]=today.split('-').map(Number), dt=new Date(y,m-1,d+i), ds=dKey(dt);
+      const r=sch.find(r=>r.dow===(dt.getDay()+6)%7);
+      if (!r||own.has(ds)) continue;
+      const busy=await sb.rpc('lesson_time_conflict',{p_date:ds,p_time:normT(r.time),p_duration:dur,p_student_id:id}).catch(()=>false);
+      if (busy) continue;
+      const row={id:genId(),student_id:id,date:ds,time:normT(r.time),held:false,paid:false,status:'scheduled'};
+      await sb.insert('sessions',row); added.push(row);
+    }
+    setSessions(p=>[...p,...added]);
+  });
+
+  // Группы (ученики, которые занимаются вместе) и Zoom — те же данные, что видит бот
+  const createGroup = (name, memberIds, sourceId) => withSync(async () => {
+    const sb=getSB(), gid=genId();
+    await sb.insert('student_groups',{id:gid,name});
+    for (const id of memberIds) await sb.update('students',{group_id:gid},id);
+    setGroups(p=>[...p,{id:gid,name,zoom_link:null}].sort((a,b)=>a.name.localeCompare(b.name)));
+    setStudents(p=>p.map(x=>memberIds.includes(x.id)?{...x,group_id:gid}:x));
+    if (!sourceId) return;
+    // Общее расписание: копируем расписание выбранного ученика остальным
+    const srcRows = schedules.filter(r=>r.student_id===sourceId);
+    const pattern = new Set(srcRows.map(r=>`${r.dow}|${normT(r.time)}`));
+    const today = todayKey();
+    const srcFuture = sessions.filter(x=>x.student_id===sourceId&&isActive(x)&&!x.held&&String(x.date)>=today
+                                         &&pattern.has(`${dowOf(x.date)}|${normT(x.time)}`));
+    let newSch = schedules.filter(r=>!memberIds.includes(r.student_id)||r.student_id===sourceId);
+    let removedIds = [], added = [];
+    for (const id of memberIds.filter(x=>x!==sourceId)) {
+      const old = new Set(schedules.filter(r=>r.student_id===id).map(r=>`${r.dow}|${normT(r.time)}`));
+      for (const x of sessions.filter(x=>x.student_id===id&&x.status==='scheduled'&&!x.held&&String(x.date)>=today
+                                         &&old.has(`${dowOf(x.date)}|${normT(x.time)}`)&&!pattern.has(`${dowOf(x.date)}|${normT(x.time)}`))) {
+        await sb.delete('sessions','id',x.id); removedIds.push(x.id);
+      }
+      await sb.delete('student_schedule','student_id',id);
+      const rows = srcRows.map(r=>({id:genId(),student_id:id,dow:r.dow,time:normT(r.time)}));
+      if (rows.length) await sb.insert('student_schedule',rows);
+      newSch = [...newSch, ...rows];
+      const ownDates = new Set(sessions.filter(x=>x.student_id===id&&!removedIds.includes(x.id)).map(x=>String(x.date)));
+      for (const x of srcFuture) {
+        if (ownDates.has(String(x.date))) continue;
+        const row={id:genId(),student_id:id,date:x.date,time:normT(x.time),held:false,paid:false,status:'scheduled'};
+        await sb.insert('sessions',row); added.push(row); ownDates.add(String(x.date));
+      }
+    }
+    setSchedules(newSch);
+    setSessions(p=>[...p.filter(x=>!removedIds.includes(x.id)),...added]);
+  });
+  const dissolveGroup = (gid) => withSync(async () => {
+    const sb=getSB();
+    for (const x of students.filter(x=>x.group_id===gid)) await sb.update('students',{group_id:null},x.id);
+    await sb.delete('student_groups','id',gid);
+    setStudents(p=>p.map(x=>x.group_id===gid?{...x,group_id:null}:x));
+    setGroups(p=>p.filter(g=>g.id!==gid));
+  });
+  const updateGroup = (gid, data) => withSync(async () => {
+    await getSB().update('student_groups',data,gid);
+    setGroups(p=>p.map(g=>g.id===gid?{...g,...data}:g));
+  });
+  const saveZoomDefault = (link) => withSync(async () => {
+    await getSB().upsert('app_settings',{key:'bot_zoom_link',value:link||null,updated_at:new Date().toISOString()});
+    setZoomDefault(link||'');
+  });
+  // Общее занятие: записи учеников той же группы в эту дату и время
+  const jointSessions = (sess) => {
+    const st = students.find(x=>x.id===sess.student_id);
+    const mates = new Set(groupMates(st, students).map(x=>x.id));
+    return sessions.filter(x=>mates.has(x.student_id)&&String(x.date)===String(sess.date)&&normT(x.time)===normT(sess.time)&&isActive(x)&&!x.held);
+  };
 
   // Оплата
   const setMonthPayment = (studentId, year, month, paid) => withSync(async () => {
@@ -390,8 +567,16 @@ function DataProvider({children}) {
   });
 
   return (
-    <DataCtx.Provider value={{students,sessions,payments,studentPayments,loading,addStudent,updateStudent,deleteStudent,addSession,removeSession,toggleSession,setMonthPayment,updateSessionTime,addPayment,deletePayment,updateNotes,toggleReceipt,reload:loadAll}}>
-      {children}
+    <DataCtx.Provider value={{students,sessions,payments,studentPayments,groups,schedules,zoomDefault,groupsReady,createGroup,setStudentStatus,dissolveGroup,updateGroup,saveZoomDefault,jointSessions,loading,loadError,addStudent,updateStudent,deleteStudent,addSession,removeSession,toggleSession,setMonthPayment,updateSessionTime,addPayment,deletePayment,updateNotes,toggleReceipt,reload:loadAll}}>
+      {!ready ? <div className="loader" style={{minHeight:'100vh'}}><div className="spinner"/>Загрузка…</div> : <>
+        {loadError && (
+          <div style={{position:'fixed',top:0,left:0,right:0,zIndex:300,background:'#FFE3E3',color:'#C92A2A',padding:'10px 16px',fontSize:13,fontWeight:600,display:'flex',gap:12,alignItems:'center',justifyContent:'center'}}>
+            ⚠️ Не удалось загрузить данные из Supabase: {loadError}
+            <button className="btn btn-ghost" style={{padding:'3px 10px',fontSize:12}} onClick={loadAll}>Повторить</button>
+          </div>
+        )}
+        {children}
+      </>}
       {sync && (
         <div className={`sync-bar ${sync==='saving'?'':sync}`}>
           {sync==='saving'&&<><div className="spinner" style={{width:14,height:14,borderWidth:2,marginRight:6}}/>Сохранение…</>}
@@ -405,12 +590,12 @@ function DataProvider({children}) {
 const useData = () => useContext(DataCtx);
 
 // ── Форма ученика ─────────────────────────────────────────────────────────────
-const EMPTY = {name:'',level:'',start_date:new Date().toISOString().slice(0,10),has_free:false,free_count:0,frequency:'2x',payment_type:'monthly',notes:''};
+const EMPTY = {name:'',level:'',start_date:new Date().toISOString().slice(0,10),has_free:false,free_count:0,frequency:'2x',payment_type:'monthly',notes:'',zoom_link:'',status:'active'};
 
 function StudentForm({student, onSave, onClose}) {
   const [f, setF] = useState(student?{...EMPTY,...student}:EMPTY);
   const set = (k,v) => setF(p=>({...p,[k]:v}));
-  const submit = (e) => { e.preventDefault(); if (!f.name.trim()) return; onSave({...f,free_count:f.has_free?Number(f.free_count):0}); };
+  const submit = (e) => { e.preventDefault(); if (!f.name.trim()) return; onSave({...f,free_count:f.has_free?Number(f.free_count):0,zoom_link:(f.zoom_link||'').trim()||null}); };
   return (
     <div className="modal-overlay">
       <div className="modal">
@@ -422,6 +607,9 @@ function StudentForm({student, onSave, onClose}) {
           <div className="field"><label>Имя *</label><input value={f.name} onChange={e=>set('name',e.target.value)} required/></div>
           <div className="field"><label>Уровень</label><input value={f.level} onChange={e=>set('level',e.target.value)} placeholder="Beginner / TOPIK 1 / A2…"/></div>
           <div className="field"><label>Дата начала</label><input type="date" value={f.start_date} onChange={e=>set('start_date',e.target.value)}/></div>
+          <div className="field"><label>Статус</label><div className="radio-group">
+            {Object.entries(STATUSES).map(([v,x])=><label key={v} className="radio-label"><input type="radio" checked={stStatus(f)===v} onChange={()=>set('status',v)}/>{x.icon} {x.label}</label>)}
+          </div></div>
           <div className="field"><label>Формат</label><div className="radio-group">
             {[['2x','2×/нед'],['3x','3×/нед']].map(([v,l])=><label key={v} className="radio-label"><input type="radio" checked={f.frequency===v} onChange={()=>set('frequency',v)}/>{l}</label>)}
           </div></div>
@@ -432,7 +620,8 @@ function StudentForm({student, onSave, onClose}) {
             <label className="checkbox-label"><input type="checkbox" checked={f.has_free} onChange={e=>set('has_free',e.target.checked)}/>Бесплатные занятия</label>
             {f.has_free&&<input type="number" min={1} max={50} value={f.free_count} onChange={e=>set('free_count',e.target.value)} style={{marginTop:7}}/>}
           </div>
-          <div className="field"><label>Заметки</label><textarea value={f.notes} onChange={e=>set('notes',e.target.value)} rows={3}/></div>
+          <div className="field"><label>Личная ссылка на Zoom</label><input value={f.zoom_link||''} onChange={e=>set('zoom_link',e.target.value)} placeholder="Необязательно — иначе ссылка группы или общая (в боте: 💻 Zoom)"/></div>
+          <div className="field"><label>Заметки</label><textarea value={f.notes||''} onChange={e=>set('notes',e.target.value)} rows={3}/></div>
           <div className="form-actions">
             <button type="button" className="btn btn-ghost" onClick={onClose}>Отмена</button>
             <button type="submit" className="btn btn-primary">{student?'Сохранить':'Добавить'}</button>
@@ -445,7 +634,15 @@ function StudentForm({student, onSave, onClose}) {
 
 // ── Карточка ученика ──────────────────────────────────────────────────────────
 function StudentCard({student, onEdit, onDelete}) {
-  const {sessions, payments, studentPayments, addPayment, deletePayment, updateNotes, toggleReceipt} = useData();
+  const {students, sessions, payments, studentPayments, addPayment, deletePayment, updateNotes, toggleReceipt, setStudentStatus} = useData();
+  const st = STATUSES[stStatus(student)];
+  const changeStatus = (v) => {
+    if (v===stStatus(student)) return;
+    const msg = v==='active' ? `Сделать активным? Занятия по расписанию будут созданы на 35 дней вперёд.`
+      : `«${STATUSES[v].label}»: будущие занятия ученика будут убраны, бот не будет создавать новые и присылать напоминания. Расписание сохранится. Продолжить?`;
+    if (confirm(msg)) setStudentStatus(student.id, v);
+  };
+  const mates = groupMates(student, students||[]);
   const {debtAmount, debtMonths, totalPaid} = calcDebt(student, sessions, payments, studentPayments);
   const myPayments = (studentPayments||[]).filter(p=>p.student_id===student.id);
   const [showPayForm, setShowPayForm] = useState(false);
@@ -455,10 +652,14 @@ function StudentCard({student, onEdit, onDelete}) {
   const [payMonth, setPayMonth] = useState(()=>{const n=new Date();return `${n.getFullYear()}-${String(n.getMonth()+1).padStart(2,'0')}`;});
   const [notesVal, setNotesVal] = useState(student.notes||'');
   return (
-    <div className={`student-card ${debtAmount>0?'has-debt':''}`}>
+    <div className={`student-card ${debtAmount>0?'has-debt':''}`} style={stStatus(student)!=='active'?{opacity:.75}:undefined}>
       <div className="card-top">
         <div className="card-avatar">{student.name.charAt(0).toUpperCase()}</div>
-        <div className="card-info"><h3>{student.name}</h3>{student.level&&<span className="badge">{student.level}</span>}</div>
+        <div className="card-info"><h3>{student.name}</h3>{student.level&&<span className="badge">{student.level}</span>}
+          <select value={stStatus(student)} onChange={e=>changeStatus(e.target.value)} title="Статус ученика"
+            style={{marginTop:4,marginLeft:student.level?6:0,fontSize:11,fontWeight:700,border:'none',borderRadius:20,padding:'2px 6px',background:st.bg,color:st.color,cursor:'pointer'}}>
+            {Object.entries(STATUSES).map(([k,x])=><option key={k} value={k}>{x.icon} {x.label}</option>)}
+          </select></div>
         <div className="card-actions">
           <button className="btn-icon" onClick={()=>onEdit(student)}>✏️</button>
           <button className="btn-icon danger" onClick={()=>onDelete(student.id)}>🗑</button>
@@ -473,6 +674,8 @@ function StudentCard({student, onEdit, onDelete}) {
         {student.has_free&&<div className="card-stat"><span className="stat-label">Бесплатных</span><span className="stat-value" style={{color:'var(--purple)'}}>{student.free_count} зан.</span></div>}
       </div>
       {student.start_date&&<div className="card-meta">📅 Начало: {new Date(student.start_date).toLocaleDateString('ru-RU')}</div>}
+      {mates.length>0&&<div className="card-meta">👥 Занимается вместе с: {mates.map(m=>m.name).join(', ')}</div>}
+      {student.zoom_link&&<div className="card-meta">💻 <a href={student.zoom_link} target="_blank" rel="noopener noreferrer">Личная ссылка Zoom</a></div>}
       {student.notes&&<div className="card-notes">{student.notes}</div>}
       {debtAmount>0?(
         <div className="debt-block">
@@ -553,12 +756,21 @@ function StudentCard({student, onEdit, onDelete}) {
 
 // ── Страница ученики ──────────────────────────────────────────────────────────
 function StudentsPage() {
-  const {students, addStudent, updateStudent, deleteStudent, loading} = useData();
+  const {students, addStudent, updateStudent, deleteStudent, setStudentStatus, loading} = useData();
   const [open, setOpen] = useState(false);
   const [editing, setEditing] = useState(null);
   const [search, setSearch] = useState('');
-  const filtered = students.filter(s=>s.name.toLowerCase().includes(search.toLowerCase()));
-  const save = (data) => { editing?updateStudent(editing.id,data):addStudent(data); setOpen(false); setEditing(null); };
+  const [stFilter, setStFilter] = useState('all');
+  const order = {active:0,waiting:1,paused:2};
+  const filtered = students.filter(s=>s.name.toLowerCase().includes(search.toLowerCase())&&(stFilter==='all'||stStatus(s)===stFilter))
+                           .sort((a,b)=>order[stStatus(a)]-order[stStatus(b)]);
+  const save = async (data) => {
+    setOpen(false); setEditing(null);
+    if (!editing) return addStudent(data);
+    const {status, ...rest} = data;
+    await updateStudent(editing.id, rest);
+    if (stStatus(editing)!==(status||'active')) await setStudentStatus(editing.id, status||'active');
+  };
   const del  = (id)  => { if (confirm('Удалить ученика и все его данные?')) deleteStudent(id); };
   return (
     <div className="page">
@@ -568,6 +780,10 @@ function StudentsPage() {
           <input className="search-input" placeholder="Поиск…" value={search} onChange={e=>setSearch(e.target.value)}/>
           <button className="btn btn-primary" onClick={()=>{setEditing(null);setOpen(true);}}>+ Добавить</button>
         </div>
+      </div>
+      <div style={{display:'flex',gap:8,flexWrap:'wrap',marginBottom:16}}>
+        {[['all','Все',students.length],...Object.entries(STATUSES).map(([k,x])=>[k,`${x.icon} ${x.label}`,students.filter(s=>stStatus(s)===k).length])].map(([k,l,n])=>
+          <button key={k} className={`btn ${stFilter===k?'btn-primary':'btn-ghost'}`} style={{padding:'5px 12px',fontSize:13}} onClick={()=>setStFilter(k)}>{l} · {n}</button>)}
       </div>
       {loading?<div className="loader"><div className="spinner"/>Загрузка…</div>:
        filtered.length===0?<div className="empty-state"><div className="empty-icon">학생</div><p>{search?'Ничего не найдено':'Добавьте первого ученика'}</p></div>:
@@ -583,21 +799,30 @@ function CalendarPage() {
   const [year,setYear]=useState(today.getFullYear());
   const [month,setMonth]=useState(today.getMonth()+1);
   const [selId,setSelId]=useState('');
-  const {students,sessions,payments,addSession,removeSession,toggleSession,setMonthPayment,updateSessionTime}=useData();
+  const {students,groups,sessions:allSessions,payments,addSession,removeSession,toggleSession,setMonthPayment,updateSessionTime}=useData();
+  const sessions=allSessions.filter(isActive);
   const [timePopup,setTimePopup]=useState(null); // {sessionId, date, currentTime}
 
   const prev=()=>{if(month===1){setMonth(12);setYear(y=>y-1);}else setMonth(m=>m-1);};
   const next=()=>{if(month===12){setMonth(1);setYear(y=>y+1);}else setMonth(m=>m+1);};
   const student=students.find(s=>s.id===selId)||null;
+  const mates=groupMates(student,students);
+  const mateKeys=new Set(sessions.filter(s=>mates.some(m=>m.id===s.student_id)).map(s=>`${s.date}|${normT(s.time)}`));
   const freeCount=student?.has_free?(student.free_count||0):0;
-  const myS=sessions.filter(s=>s.student_id===selId&&new Date(s.date).getFullYear()===year&&new Date(s.date).getMonth()+1===month).sort((a,b)=>a.date.localeCompare(b.date));
-  const allHeld=sessions.filter(s=>s.student_id===selId&&s.held).sort((a,b)=>a.date.localeCompare(b.date));
+  const myS=sessions.filter(s=>s.student_id===selId&&sY(s.date)===year&&sM(s.date)===month).sort((a,b)=>String(a.date).localeCompare(String(b.date)));
+  const allHeld=sessions.filter(s=>s.student_id===selId&&s.held).sort((a,b)=>String(a.date).localeCompare(String(b.date)));
   const getHeldIdx=id=>allHeld.findIndex(s=>s.id===id)+1;
   const days=[],last=new Date(year,month,0).getDate();
   for(let d=1;d<=last;d++){const dow=(new Date(year,month-1,d).getDay()+6)%7;days.push({day:d,dow});}
   const firstDow=days[0].dow;
   const blanks=Array(firstDow).fill(null);
-  const byDate={};myS.forEach(s=>{byDate[s.date]=s;});
+  // В день может быть несколько занятий (например, перенос на другое время того же дня)
+  const byDate={};myS.forEach(s=>{(byDate[s.date]=byDate[s.date]||[]).push(s);});
+  Object.values(byDate).forEach(l=>l.sort((a,b)=>(a.time||'').localeCompare(b.time||'')));
+  const askRemove=(s)=>{
+    if((s.held||s.paid)&&!confirm('Занятие уже отмечено как проведённое/оплаченное. Удалить его?')) return;
+    removeSession(s.id);
+  };
   const monthPay=payments.find(p=>p.student_id===selId&&p.year===year&&p.month===month);
   const heldCount=myS.filter(s=>s.held).length;
   return (
@@ -606,7 +831,7 @@ function CalendarPage() {
       <div className="cal-controls">
         <select className="ss" value={selId} onChange={e=>setSelId(e.target.value)}>
           <option value="">— Выберите ученика —</option>
-          {students.map(s=><option key={s.id} value={s.id}>{s.name}</option>)}
+          {students.map(s=><option key={s.id} value={s.id}>{s.name}{stStatus(s)!=='active'?` (${STATUSES[stStatus(s)].label.toLowerCase()})`:''}</option>)}
         </select>
         <div className="month-nav">
           <button className="btn-icon" onClick={prev}>◀</button>
@@ -616,32 +841,44 @@ function CalendarPage() {
       </div>
       {!student?<div className="empty-state"><div className="empty-icon">📅</div><p>Выберите ученика</p></div>:(
         <>
-          <div className="cal-hint">Нажмите на день чтобы добавить или удалить занятие</div>
+          <div className="cal-hint">Нажмите на пустой день, чтобы добавить занятие, на день с занятием — чтобы удалить. Будущие занятия при удалении отменяются (бот не создаст их заново).</div>
+          {mates.length>0&&<div className="cal-hint" style={{background:'var(--blue-lt)',color:'var(--blue)'}}>
+            👥 {groups.find(g=>g.id===student.group_id)?.name||'Группа'}: занимается вместе с {mates.map(m=>m.name).join(', ')}.
+            Общие занятия отмечены 👥 — отмена и смена времени применяются ко всем участникам. «Проведено» и оплата отмечаются каждому отдельно.</div>}
           <div className="calendar-wrap">
             <div className="cal-grid">
               {WDAYS.map(d=><div key={d} className="cal-head">{d}</div>)}
               {blanks.map((_,i)=><div key={`b${i}`}/>)}
               {days.map(({day,dow})=>{
                 const k=`${year}-${pad(month)}-${pad(day)}`;
-                const s=byDate[k]; const isToday=k===dKey(new Date());
-                const hIdx=s?.held?getHeldIdx(s.id):0;
-                const isFree=hIdx>0&&hIdx<=freeCount;
+                const list=byDate[k]||[]; const isToday=k===dKey(new Date());
+                const anyPaidHeld=list.some(s=>{const i=s.held?getHeldIdx(s.id):0;return s.held&&!(i>0&&i<=freeCount);});
                 return (
-                  <div key={k} className={`cal-day ${s?'has-session':''} ${isToday?'today':''} ${s?.held&&!isFree?'held':''}`}
+                  <div key={k} className={`cal-day ${list.length?'has-session':''} ${isToday?'today':''} ${anyPaidHeld?'held':''}`}
                     onClick={()=>{
-      if(!student) return;
-      if(s) removeSession(s.id);
-      else setTimePopup({date:k, studentId:student.id, isNew:true, time:''});
-    }}>
+                      if(!student) return;
+                      if(list.length===1) askRemove(list[0]);
+                      else if(!list.length) setTimePopup({date:k, studentId:student.id, isNew:true, time:''});
+                    }}>
                     <span className="day-num">{day}</span>
-                    {s&&<div className="session-controls" onClick={e=>e.stopPropagation()}>
+                    {list.map(s=>{
+                      const hIdx=s.held?getHeldIdx(s.id):0;
+                      const isFree=hIdx>0&&hIdx<=freeCount;
+                      return (
+                    <div key={s.id} className="session-controls" onClick={e=>e.stopPropagation()}>
                       {isFree?<span style={{fontSize:9,color:'var(--purple)',fontWeight:700}}>бесплатно</span>:<>
-                        {s.time&&<span className="session-time-badge" onClick={()=>setTimePopup({sessionId:s.id,date:k,isNew:false,time:s.time||''})}>⏰ {s.time}</span>}
+                        {s.time&&<span className="session-time-badge" onClick={()=>setTimePopup({sessionId:s.id,date:k,isNew:false,time:s.time||''})}>⏰ {s.time}{mateKeys.has(`${s.date}|${normT(s.time)}`)&&' 👥'}{s.zoom_sent_at&&' 💻'}</span>}
                         {!s.time&&<span style={{fontSize:9,color:'var(--ink3)',cursor:'pointer'}} onClick={()=>setTimePopup({sessionId:s.id,date:k,isNew:false,time:''})}>+ время</span>}
-                        <label className="check-wrap"><input type="checkbox" checked={s.held} onChange={()=>toggleSession(s.id,'held')}/>✓</label>
-                        {student.payment_type==='perSession'&&<label className="check-wrap paid-check"><input type="checkbox" checked={s.paid} onChange={()=>toggleSession(s.id,'paid')}/>₩</label>}
+                        <div style={{display:'flex',gap:6,alignItems:'center'}}>
+                          <label className="check-wrap" title="Проведено"><input type="checkbox" checked={!!s.held} onChange={()=>toggleSession(s.id,'held')}/>✓</label>
+                          {student.payment_type==='perSession'&&<label className="check-wrap paid-check" title="Оплачено"><input type="checkbox" checked={!!s.paid} onChange={()=>toggleSession(s.id,'paid')}/>₩</label>}
+                          {list.length>1&&<span title="Удалить занятие" style={{fontSize:10,color:'var(--ink3)',cursor:'pointer',marginLeft:'auto'}} onClick={()=>askRemove(s)}>✕</span>}
+                        </div>
                       </>}
-                    </div>}
+                    </div>);
+                    })}
+                    {list.length>0&&<span title="Добавить ещё занятие в этот день" style={{fontSize:9,color:'var(--ink3)',cursor:'pointer'}}
+                      onClick={e=>{e.stopPropagation();setTimePopup({date:k, studentId:student.id, isNew:true, time:''});}}>+ ещё</span>}
                   </div>
                 );
               })}
@@ -686,7 +923,8 @@ function CalendarPage() {
                 <button className="btn btn-primary" onClick={()=>{
                   const val = document.getElementById('time-input-popup').value;
                   if (timePopup.isNew) {
-                    addSession(timePopup.studentId, timePopup.date, val);
+                    const both = mates.length>0 && confirm(`Это общее занятие? Добавить его также: ${mates.map(m=>m.name).join(', ')}?`);
+                    addSession(timePopup.studentId, timePopup.date, val, both);
                   } else {
                     updateSessionTime(timePopup.sessionId, val);
                   }
@@ -736,10 +974,11 @@ function ReportsPage() {
   const today=new Date();
   const [year,setYear]=useState(today.getFullYear());
   const [month,setMonth]=useState(today.getMonth()+1);
-  const {students,sessions,payments,studentPayments}=useData();
+  const {students,sessions:allSessions,payments,studentPayments}=useData();
+  const sessions=allSessions.filter(isActive);
   const prev=()=>{if(month===1){setMonth(12);setYear(y=>y-1);}else setMonth(m=>m-1);};
   const next=()=>{if(month===12){setMonth(1);setYear(y=>y+1);}else setMonth(m=>m+1);};
-  const active=students.filter(s=>sessions.some(ses=>{if(ses.student_id!==s.id)return false;const d=new Date(ses.date);return d.getFullYear()===year&&d.getMonth()+1===month;}));
+  const active=students.filter(s=>sessions.some(ses=>ses.student_id===s.id&&sY(ses.date)===year&&sM(ses.date)===month));
   // Платежи из таблицы payments за выбранный месяц
   const monthPaymentsSum = (studentId) => {
     return (studentPayments||[]).filter(p=>{
@@ -765,10 +1004,7 @@ function ReportsPage() {
     const myS=sessions.filter(x=>x.student_id===s.id);
     const allHeld=myS.filter(x=>x.held).sort((a,b)=>a.date.localeCompare(b.date));
     const fc=s.has_free?(s.free_count||0):0;
-    const monthHeld=myS.filter(x=>{
-      const d=new Date(x.date);
-      return d.getFullYear()===year&&d.getMonth()+1===month&&x.held;
-    });
+    const monthHeld=myS.filter(x=>sY(x.date)===year&&sM(x.date)===month&&x.held);
     const billable=monthHeld.filter(x=>allHeld.findIndex(y=>y.id===x.id)+1>fc);
     return sum+billable.length*sRate(s.frequency);
   },0);
@@ -780,15 +1016,12 @@ function ReportsPage() {
     if(s.payment_type==='monthly'){
       const p=payments.find(p=>p.student_id===s.id&&p.year===year&&p.month===month);
       const viaMonthly=p?.paid?MONTHLY_RATES[s.frequency]:0;
-      return sum+viaMonthly+viaPayments;
+      return sum+Math.max(viaMonthly,viaPayments);
     }
     const myS=sessions.filter(x=>x.student_id===s.id);
     const allHeld=myS.filter(x=>x.held).sort((a,b)=>a.date.localeCompare(b.date));
     const fc=s.has_free?(s.free_count||0):0;
-    const paidS=myS.filter(x=>{
-      const d=new Date(x.date);
-      return d.getFullYear()===year&&d.getMonth()+1===month&&x.held&&x.paid&&allHeld.findIndex(y=>y.id===x.id)+1>fc;
-    });
+    const paidS=myS.filter(x=>sY(x.date)===year&&sM(x.date)===month&&x.held&&x.paid&&allHeld.findIndex(y=>y.id===x.id)+1>fc);
     return sum+paidS.length*sRate(s.frequency)+viaPayments;
   },0);
 
@@ -971,8 +1204,12 @@ const KS = {
   slotData:(y,m)=>`kt_s3_slots_${y}_${m}`, custTime:(y,m)=>`kt_s3_ctime_${y}_${m}`,
   workAvail:(y,m)=>`kt_s3_wavail_${y}_${m}`,
 };
-const ls=(k,fb)=>{try{const r=localStorage.getItem(k);return r?JSON.parse(r):fb;}catch{return fb;}};
-const lss=(k,v)=>localStorage.setItem(k,JSON.stringify(v));
+// Чтение: сначала Supabase (app_settings), затем localStorage. Запись: в оба места.
+const ls=(k,fb)=>{if(k in REMOTE)return REMOTE[k]??fb;try{const r=localStorage.getItem(k);return r?JSON.parse(r):fb;}catch{return fb;}};
+const lss=(k,v)=>{REMOTE[k]=v;try{localStorage.setItem(k,JSON.stringify(v));}catch{}saveRemote(k,v);};
+// Шаблон дней недели задаётся на месяц; для нового месяца берём последний сохранённый
+const DOW_LAST='kt_s3_dow_last';
+const lsDow=(y,m)=>ls(KS.dowTypes(y,m),ls(DOW_LAST,DEFAULT_DOW_TYPES));
 
 function genSlots(s){
   const sl=[];let h=s.startHour,m=s.startMin||0;
@@ -996,12 +1233,13 @@ function typeColorS(type){
 
 function SchedulePage(){
   const today=new Date();
-  const {students, sessions} = useData(); // занятия учеников из Supabase
+  const {students, sessions:allSessions} = useData(); // занятия учеников из Supabase
+  const sessions = allSessions.filter(isActive);
   const [lang,setLang]=useState(()=>ls(KS.lang,'ru'));
   const [year,setYear]=useState(today.getFullYear());
   const [month,setMonth]=useState(today.getMonth()+1);
   const [settings,setSettings]=useState(()=>ls(KS.settings,DEFAULT_SETTINGS_S));
-  const [dowTypes,setDowTypes]=useState(()=>ls(KS.dowTypes(today.getFullYear(),today.getMonth()+1),DEFAULT_DOW_TYPES));
+  const [dowTypes,setDowTypes]=useState(()=>lsDow(today.getFullYear(),today.getMonth()+1));
   const [dayTypes,setDayTypes]=useState(()=>ls(KS.dayTypes(today.getFullYear(),today.getMonth()+1),{}));
   const [slotData,setSlotData]=useState(()=>ls(KS.slotData(today.getFullYear(),today.getMonth()+1),{}));
   const [custTime,setCustTime]=useState(()=>ls(KS.custTime(today.getFullYear(),today.getMonth()+1),{}));
@@ -1018,7 +1256,7 @@ function SchedulePage(){
   const TYPE_LIST=lang==='ko'?['normal','work','rest','yeoncha']:['normal','work','rest'];
 
   useEffect(()=>{
-    setDowTypes(ls(KS.dowTypes(year,month),DEFAULT_DOW_TYPES));
+    setDowTypes(lsDow(year,month));
     setDayTypes(ls(KS.dayTypes(year,month),{}));
     setSlotData(ls(KS.slotData(year,month),{}));
     setCustTime(ls(KS.custTime(year,month),{}));
@@ -1036,7 +1274,7 @@ function SchedulePage(){
   const changeLang=(l)=>{setLang(l);lss(KS.lang,l);};
   const getDayType=(ds,dow)=>dayTypes[ds]??dowTypes[dow]??'normal';
   const setDayType=(ds,type)=>{const nd={...dayTypes};if(type===(dowTypes[popup?.dow]??'normal'))delete nd[ds];else nd[ds]=type;setDayTypes(nd);lss(KS.dayTypes(year,month),nd);};
-  const setDowType=(dow,type)=>{const nd={...dowTypes,[dow]:type};setDowTypes(nd);lss(KS.dowTypes(year,month),nd);};
+  const setDowType=(dow,type)=>{const nd={...dowTypes,[dow]:type};setDowTypes(nd);lss(KS.dowTypes(year,month),nd);lss(DOW_LAST,nd);};
   const updateSlots=(nd)=>{setSlotData(nd);lss(KS.slotData(year,month),nd);};
   const toggleSlot=(ds,slotId)=>{
     // Находим слот по id
@@ -1165,6 +1403,7 @@ function SchedulePage(){
           ))}
         </div>
         <span style={{fontSize:11,color:'var(--ink3)',paddingTop:6}}>{t.defaultDaysHint}</span>
+        {lang==='ru'&&<span style={{fontSize:11,color:'var(--blue)',width:'100%'}}>🤖 Бот предлагает ученикам для записи только «обычные» дни и слоты, не отмеченные «Занята».</span>}
       </div>
 
       {/* Легенда */}
@@ -1413,12 +1652,116 @@ function SchedulePage(){
 }
 
 // ── Основной компонент ────────────────────────────────────────────────────────
+
+// ── Группы (ученики, которые занимаются вместе) и ссылки на Zoom ──────────────
+function ZoomInput({value, onSave, placeholder}) {
+  const [v, setV] = useState(value||'');
+  useEffect(()=>setV(value||''), [value]);
+  const bad = v.trim() && !/^https?:\/\/\S+$/.test(v.trim());
+  return (
+    <div style={{display:'flex',gap:8,alignItems:'center'}}>
+      <input className="search-input" style={{flex:1,minWidth:0}} value={v} placeholder={placeholder||'https://zoom.us/j/…'} onChange={e=>setV(e.target.value)}/>
+      <button className="btn btn-primary" disabled={bad||(v.trim()===(value||''))} onClick={()=>onSave(v.trim()||null)}>Сохранить</button>
+      {bad&&<span style={{fontSize:12,color:'var(--red,#C92A2A)'}}>не ссылка</span>}
+    </div>
+  );
+}
+
+function GroupsPage() {
+  const {students, sessions, groups, schedules, zoomDefault, groupsReady, createGroup, dissolveGroup, updateGroup, saveZoomDefault} = useData();
+  const [sel, setSel] = useState([]);
+  const [name, setName] = useState('');
+  const [source, setSource] = useState('');
+  const schedOf = id => schedules.filter(r=>r.student_id===id);
+  const free = students.filter(s=>!s.group_id);
+  const selected = free.filter(s=>sel.includes(s.id));
+  const keyOf = id => schedOf(id).map(r=>`${r.dow}|${normT(r.time)}`).sort().join(',');
+  const distinct = [...new Set(selected.map(s=>keyOf(s.id)).filter(Boolean))];
+  const autoName = selected.map(s=>s.name).join(' + ');
+  const today = todayKey();
+  const toggle = id => setSel(p=>p.includes(id)?p.filter(x=>x!==id):[...p,id]);
+  const create = () => {
+    if (selected.length<2) return;
+    let src = source;
+    if (distinct.length<=1) src = (selected.find(s=>keyOf(s.id))||{}).id || '';
+    else if (!src) { alert('У учеников разное расписание — выберите, чьё сделать общим.'); return; }
+    createGroup((name.trim()||autoName).slice(0,100), selected.map(s=>s.id), src==='none'?'':src);
+    setSel([]); setName(''); setSource('');
+  };
+  const card = {background:'var(--surface)',border:'1.5px solid var(--border)',borderRadius:'var(--radius)',padding:18,boxShadow:'var(--shadow)',marginBottom:16};
+  return (
+    <div className="page">
+      <div className="page-header"><div className="page-title"><span className="ti">💻</span><h1>Группы и Zoom</h1><span className="count-badge">{groups.length}</span></div></div>
+      {!groupsReady&&<div className="cal-hint" style={{background:'#FFE3E3',color:'#C92A2A'}}>⚠️ В Supabase нет таблицы групп — выполните обновлённый schema.sql (SQL Editor → Run) и обновите страницу.</div>}
+
+      <div style={card}>
+        <h3 style={{marginBottom:6}}>🌐 Общая ссылка на Zoom</h3>
+        <div className="card-meta">Бот сам присылает ученику ссылку за 30 минут до урока и добавляет её в напоминание.
+          Какая ссылка уходит: ссылка группы → личная ссылка ученика (в его карточке) → эта общая.</div>
+        <ZoomInput value={zoomDefault} onSave={saveZoomDefault}/>
+      </div>
+
+      <h3 style={{margin:'6px 0 10px'}}>👥 Группы</h3>
+      {groups.length===0&&<div className="card-meta">Групп пока нет — объедините учеников ниже.</div>}
+      <div className="cards-grid" style={{marginBottom:20}}>
+        {groups.map(g=>{
+          const members = students.filter(s=>s.group_id===g.id);
+          const next = [...new Set(sessions.filter(x=>members.some(m=>m.id===x.student_id)&&isActive(x)&&!x.held&&String(x.date)>=today)
+                         .map(x=>`${x.date} ${normT(x.time)}`))].sort().slice(0,4);
+          const sent = sessions.filter(x=>members.some(m=>m.id===x.student_id)&&String(x.date)===today&&x.zoom_sent_at);
+          return (
+            <div key={g.id} className="student-card">
+              <div className="card-top">
+                <div className="card-avatar">👥</div>
+                <div className="card-info"><h3>{g.name}</h3>
+                  <div className="card-meta" style={{margin:0}}>{members.map(m=>m.name).join(', ')||'нет участников'}</div></div>
+                <div className="card-actions">
+                  <button className="btn-icon danger" title="Разъединить" onClick={()=>{if(confirm(`Разъединить «${g.name}»? Занятия и расписания учеников останутся.`)) dissolveGroup(g.id);}}>✕</button>
+                </div>
+              </div>
+              {members.map(m=><div key={m.id} className="card-meta">📆 {m.name}: {schedText(schedOf(m.id))}</div>)}
+              <div className="card-meta">🗓 Ближайшие общие: {next.length?next.map(x=>{const [d,t]=x.split(' ');return `${d.slice(8)}.${d.slice(5,7)} ${t}`;}).join(', '):'—'}</div>
+              {sent.length>0&&<div className="card-meta" style={{color:'var(--green,#2B8A3E)'}}>💻 Ссылка на сегодня отправлена</div>}
+              <div className="field" style={{marginTop:6}}><label>Ссылка Zoom группы</label>
+                <ZoomInput value={g.zoom_link} placeholder={zoomDefault?'пусто — общая ссылка':'https://zoom.us/j/…'} onSave={v=>updateGroup(g.id,{zoom_link:v})}/></div>
+            </div>);
+        })}
+      </div>
+
+      <div style={card}>
+        <h3 style={{marginBottom:6}}>➕ Объединить учеников</h3>
+        <div className="card-meta">Отметьте учеников, которые занимаются вместе. Их занятия в одно время станут общими:
+          бот не будет считать это конфликтом, перенос и отмена применятся ко всем, ссылка на Zoom придёт всем.
+          Оплата и долг считаются каждому отдельно.</div>
+        {free.length<2?<div className="card-meta">Нужно минимум два ученика без группы.</div>:<>
+          <div style={{display:'flex',flexDirection:'column',gap:6,margin:'8px 0'}}>
+            {free.map(s=><label key={s.id} className="checkbox-label"><input type="checkbox" checked={sel.includes(s.id)} onChange={()=>toggle(s.id)}/>
+              {s.name} <span style={{color:'var(--ink3)',fontSize:12}}>· {schedText(schedOf(s.id))}</span></label>)}
+          </div>
+          {selected.length>=2&&<>
+            <div className="field"><label>Название</label><input value={name} placeholder={autoName} onChange={e=>setName(e.target.value)}/></div>
+            {distinct.length>1&&<div className="field" style={{marginTop:8}}><label>Расписания разные — какое сделать общим?</label>
+              <div className="radio-group" style={{flexDirection:'column',alignItems:'flex-start'}}>
+                {selected.filter(s=>keyOf(s.id)).map(s=><label key={s.id} className="radio-label"><input type="radio" checked={source===s.id} onChange={()=>setSource(s.id)}/>{s.name}: {schedText(schedOf(s.id))}</label>)}
+                <label className="radio-label"><input type="radio" checked={source==='none'} onChange={()=>setSource('none')}/>Не менять расписания</label>
+              </div></div>}
+            <div className="form-actions" style={{justifyContent:'flex-start'}}>
+              <button className="btn btn-primary" onClick={create} disabled={!groupsReady}>Объединить ({selected.length})</button>
+            </div>
+          </>}
+        </>}
+      </div>
+    </div>
+  );
+}
+
 const TABS = [
   {id:'students',  label:'Ученики',    icon:'👥'},
   {id:'calendar',  label:'Календарь',  icon:'📅'},
   {id:'debts',     label:'Долги',      icon:'⚠️'},
   {id:'reports',   label:'Отчёты',     icon:'📊'},
   {id:'schedule',  label:'Расписание', icon:'🗓'},
+  {id:'groups',    label:'Группы и Zoom', icon:'💻'},
 ];
 
 function Shell() {
@@ -1441,7 +1784,7 @@ function Shell() {
           ))}
         </ul>
         <div className="sidebar-footer">
-          <span>v2.0 · Supabase</span>
+          <span>v3.1 · Supabase</span>
           <button onClick={()=>{if(confirm('Отключить Supabase и сбросить конфигурацию?')){clearConfig();}}} title="Сменить базу данных">⚙️</button>
         </div>
       </nav>
@@ -1451,6 +1794,7 @@ function Shell() {
         {tab==='debts'   &&<DebtsPage/>}
         {tab==='reports'  &&<ReportsPage/>}
         {tab==='schedule' &&<SchedulePage/>}
+        {tab==='groups'   &&<GroupsPage/>}
       </main>
     </div>
   );
@@ -1465,43 +1809,6 @@ function App() {
 ReactDOM.createRoot(document.getElementById('root')).render(<App/>);
 </script>
 
-<script>
-// ── Восстановление данных расписания ─────────────────────────────────────────
-// Эти данные перенесены из локальной версии. Запускается один раз.
-(function() {
-  const RESTORE_KEY = 'kt_schedule_restored_v1';
-  if (localStorage.getItem(RESTORE_KEY)) return; // уже восстановлено
-
-  const scheduleData = {
-    "kt_s3_dtype_2026_6": "{\"2026-06-25\":\"yeoncha\"}",
-    "kt_s3_slots_2026_7": JSON.stringify({
-      "2026-07-01_slot0":"busy","2026-07-03_slot0":"busy",
-      "2026-07-01_slot1":"free","2026-07-01_slot2":"free",
-      "2026-07-03_slot1":"free","2026-07-03_slot2":"free",
-      "2026-07-07_slot0":"free","2026-07-07_slot1":"free","2026-07-07_slot2":"free",
-      "2026-07-08_slot0":"free","2026-07-08_slot1":"free","2026-07-08_slot2":"free",
-      "2026-07-10_slot0":"free","2026-07-10_slot1":"free","2026-07-10_slot2":"free",
-      "2026-07-14_slot0":"free","2026-07-14_slot1":"free","2026-07-14_slot2":"free",
-      "2026-07-15_slot0":"free","2026-07-15_slot1":"free","2026-07-15_slot2":"free",
-      "2026-07-17_slot0":"free","2026-07-17_slot1":"free","2026-07-17_slot2":"free",
-      "2026-07-21_slot0":"free","2026-07-21_slot1":"free","2026-07-21_slot2":"free",
-      "2026-07-22_slot0":"free","2026-07-22_slot1":"free","2026-07-22_slot2":"free",
-      "2026-07-24_slot0":"free","2026-07-24_slot1":"free","2026-07-24_slot2":"free",
-      "2026-07-28_slot0":"free","2026-07-28_slot1":"free","2026-07-28_slot2":"free",
-      "2026-07-29_slot0":"free","2026-07-29_slot1":"free","2026-07-29_slot2":"free",
-      "2026-07-31_slot0":"free","2026-07-31_slot1":"free","2026-07-31_slot2":"free"
-    }),
-    "kt_s3_lang": "\"ru\""
-  };
-
-  for (const [key, value] of Object.entries(scheduleData)) {
-    localStorage.setItem(key, value);
-  }
-
-  localStorage.setItem(RESTORE_KEY, '1');
-  console.log('✓ Данные расписания восстановлены');
-})();
-</script>
 
 </body>
 </html>
