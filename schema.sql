@@ -153,6 +153,49 @@ CREATE TABLE IF NOT EXISTS reminders_log (
   sent_at       TIMESTAMPTZ DEFAULT NOW()
 );
 
+-- ── Домашние задания ─────────────────────────────────────────────────────────
+-- Статусы: assigned — задано; submitted — сдано, на проверке;
+--          accepted — проверено и принято; returned — возвращено на доработку.
+-- pending_notice: уведомление, которое бот должен отправить ученику
+--   (так веб-панель «просит» бота: assigned | remind | accepted | returned).
+CREATE TABLE IF NOT EXISTS homework (
+  id               UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  student_id       UUID NOT NULL REFERENCES students(id) ON DELETE CASCADE,
+  batch_id         UUID,                       -- одно задание сразу нескольким ученикам (группе)
+  description      TEXT NOT NULL,
+  due_date         DATE,
+  status           TEXT NOT NULL DEFAULT 'assigned',
+  tutor_comment    TEXT,
+  assigned_at      TIMESTAMPTZ DEFAULT NOW(),
+  submitted_at     TIMESTAMPTZ,
+  checked_at       TIMESTAMPTZ,
+  remind_count     INTEGER NOT NULL DEFAULT 0,
+  last_reminded_at TIMESTAMPTZ,
+  pending_notice   TEXT,
+  resend_to_tutor  BOOLEAN NOT NULL DEFAULT FALSE,  -- веб-панель: «прислать мне фото в Telegram»
+  created_at       TIMESTAMPTZ DEFAULT NOW()
+);
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'homework_status_check') THEN
+    ALTER TABLE homework ADD CONSTRAINT homework_status_check
+      CHECK (status IN ('assigned','submitted','accepted','returned'));
+  END IF;
+END $$;
+CREATE INDEX IF NOT EXISTS homework_student_idx ON homework(student_id);
+CREATE INDEX IF NOT EXISTS homework_status_idx ON homework(status);
+
+-- Что ученик прислал: фото / файл (Telegram file_id) или текст ответа
+CREATE TABLE IF NOT EXISTS homework_files (
+  id           UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  homework_id  UUID NOT NULL REFERENCES homework(id) ON DELETE CASCADE,
+  kind         TEXT NOT NULL DEFAULT 'photo',   -- 'photo' | 'document' | 'text'
+  file_id      TEXT,
+  text         TEXT,
+  created_at   TIMESTAMPTZ DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS homework_files_hw_idx ON homework_files(homework_id);
+
 -- ── Row Level Security ───────────────────────────────────────────────────────
 -- ВНИМАНИЕ: политики ниже открывают таблицы для любого, у кого есть ключ
 -- проекта (так было и раньше — веб-панель работает на anon-ключе).
@@ -161,7 +204,8 @@ DO $$
 DECLARE t TEXT;
 BEGIN
   FOREACH t IN ARRAY ARRAY['students','student_groups','applications','sessions','monthly_payments',
-                           'payments','student_schedule','app_settings','reminders_log']
+                           'payments','student_schedule','app_settings','reminders_log',
+                           'homework','homework_files']
   LOOP
     EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY', t);
     EXECUTE format('DROP POLICY IF EXISTS "service_all" ON %I', t);

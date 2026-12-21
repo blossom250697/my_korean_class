@@ -31,6 +31,11 @@ try:
     ZOOM_LEAD_MINUTES = int((os.getenv("ZOOM_LEAD_MINUTES") or "30").strip())
 except ValueError:
     ZOOM_LEAD_MINUTES = 30
+# Во сколько (по Сеулу) бот напоминает ученикам о домашнем задании, срок которого завтра или сегодня
+try:
+    HOMEWORK_REMIND_HOUR = int((os.getenv("HOMEWORK_REMIND_HOUR") or "12").strip()) % 24
+except ValueError:
+    HOMEWORK_REMIND_HOUR = 12
 
 # ── Тексты ────────────────────────────────────────────────────────────────────
 WELCOME_TEXT = {

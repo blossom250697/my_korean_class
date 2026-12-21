@@ -15,14 +15,14 @@ from datetime import date, datetime, timedelta
 from html import escape as h
 
 from aiogram import Bot, Dispatcher, F
-from aiogram.filters import Command, CommandStart
+from aiogram.filters import Command, CommandStart, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import (
     Message, CallbackQuery, User,
     InlineKeyboardMarkup, InlineKeyboardButton,
-    ReplyKeyboardMarkup, KeyboardButton,
+    ReplyKeyboardMarkup, KeyboardButton, InputMediaPhoto,
 )
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
@@ -30,7 +30,7 @@ from config import (
     BOT_TOKEN, TUTOR_ID, TEXTS,
     WELCOME_TEXT, FORMAT_TEXT, PRICING_TEXT,
     PAYMENT_TERMS_TEXT, TRIAL_INFO_TEXT, CONTACT_TEXT,
-    MIN_BOOKING_DAYS_AHEAD, PAYMENT_DETAILS, ZOOM_LEAD_MINUTES,
+    MIN_BOOKING_DAYS_AHEAD, PAYMENT_DETAILS, ZOOM_LEAD_MINUTES, HOMEWORK_REMIND_HOUR,
 )
 import db
 import logic
@@ -222,6 +222,21 @@ class ZoomForm(StatesGroup):
     link = State()
 
 
+class HomeworkForm(StatesGroup):
+    target = State()
+    text = State()
+    due = State()
+
+
+class HomeworkSubmit(StatesGroup):
+    choose = State()
+    files = State()
+
+
+class HomeworkCheck(StatesGroup):
+    comment = State()
+
+
 class RemindForm(StatesGroup):
     type_select = State()
     student_select = State()
@@ -243,7 +258,8 @@ def tutor_kb() -> ReplyKeyboardMarkup:
         [KeyboardButton(text="📋 Заявки"), KeyboardButton(text="👥 Ученики")],
         [KeyboardButton(text="📅 Расписание"), KeyboardButton(text="💸 Должники")],
         [KeyboardButton(text="👥 Пары и группы"), KeyboardButton(text="💻 Zoom")],
-        [KeyboardButton(text="📣 Рассылка"), KeyboardButton(text="❓ Помощь")],
+        [KeyboardButton(text="📝 Домашние задания"), KeyboardButton(text="📣 Рассылка")],
+        [KeyboardButton(text="❓ Помощь")],
     ], resize_keyboard=True, is_persistent=True)
 
 
@@ -254,6 +270,7 @@ def student_kb(lang: str, has_upcoming: bool = False) -> ReplyKeyboardMarkup:
             [KeyboardButton(text="💰 Мой баланс"), KeyboardButton(text="💳 Стоимость и оплата")],
             [KeyboardButton(text="📚 Формат занятий"), KeyboardButton(text="💬 Связаться с преподавателем")],
         ]
+        rows.insert(1, [KeyboardButton(text="📝 Домашнее задание")])
         if has_upcoming:
             rows.insert(1, [KeyboardButton(text="🔄 Перенести занятие")])
     else:
@@ -262,6 +279,7 @@ def student_kb(lang: str, has_upcoming: bool = False) -> ReplyKeyboardMarkup:
             [KeyboardButton(text="💰 My balance"), KeyboardButton(text="💳 Pricing & payment")],
             [KeyboardButton(text="📚 Lesson format"), KeyboardButton(text="💬 Contact teacher")],
         ]
+        rows.insert(1, [KeyboardButton(text="📝 Homework")])
         if has_upcoming:
             rows.insert(1, [KeyboardButton(text="🔄 Reschedule lesson")])
     return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True, is_persistent=True)
@@ -2220,6 +2238,8 @@ async def cmd_help(msg: Message):
             "📅 Расписание (/schedule_set) — занятия недели, постоянное расписание\n"
             "💸 Должники (/debtors), 👥 Ученики (/students)\n"
             "📣 Рассылка (/remind) — напоминания об уроках и оплате\n"
+            "📝 Домашние задания (/homework) — задать ДЗ, проверить сданное, напомнить. "
+            f"Бот сам напоминает в {HOMEWORK_REMIND_HOUR}:00 накануне и в день срока\n"
             "👥 Пары и группы (/groups) — ученики, которые занимаются вместе\n"
             f"💻 Zoom (/zoom) — ссылки; бот сам отправит её за {ZOOM_LEAD_MINUTES} мин до урока\n"
             "/cancel_session — отменить занятие ученика\n"
@@ -2339,6 +2359,683 @@ async def do_cancel_session(cb: CallbackQuery):
     await cb.message.edit_text(f"✅ Занятие отменено: {', '.join(names)}.\nУведомлено в Telegram: {notified} из {len(names)}.")
     await cb.answer()
 
+# ── Домашние задания ──────────────────────────────────────────────────────────
+# Преподаватель задаёт ДЗ (в боте или веб-панели) → ученик получает описание →
+# сдаёт фото/файлы/текст через бота → преподавателю приходит уведомление с фото →
+# «Принять» или «На доработку» → ученику приходит результат.
+
+HW_STUDENT_BTN = {"📝 Домашнее задание", "📝 Homework"}
+_hw_albums: set = set()          # альбомы, на которые уже ответили (чтобы не отвечать на каждое фото)
+
+
+def _album_first(msg: Message) -> bool:
+    """True для одиночного сообщения или первого фото альбома."""
+    gid = msg.media_group_id
+    if not gid:
+        return True
+    if gid in _hw_albums:
+        return False
+    if len(_hw_albums) > 500:
+        _hw_albums.clear()
+    _hw_albums.add(gid)
+    return True
+
+
+def hw_due_line(hw: dict, lang: str) -> str:
+    if not hw.get("due_date"):
+        return L(lang, "📆 Срок: не указан", "📆 Due: no deadline")
+    d = to_date(hw["due_date"])
+    diff = (d - today_seoul()).days
+    extra = {0: L(lang, " (сегодня)", " (today)"), 1: L(lang, " (завтра)", " (tomorrow)")}.get(diff, "")
+    if diff < 0 and hw.get("status") in db.HW_OPEN:
+        extra = L(lang, " ⚠️ срок прошёл", " ⚠️ overdue")
+    return L(lang, "📆 Сдать до: ", "📆 Due: ") + date_label(d, lang) + extra
+
+
+def hw_short(hw: dict, n: int = 28) -> str:
+    text = " ".join((hw.get("description") or "").split())
+    return text if len(text) <= n else text[:n - 1] + "…"
+
+
+def hw_submit_kb(hw_id: str, lang: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
+        text=L(lang, "📤 Сдать ДЗ", "📤 Submit homework"), callback_data=f"hw_sub_{hw_id}")]])
+
+
+def hw_notice_text(hw: dict, kind: str, lang: str) -> str:
+    desc = h(hw.get("description") or "")
+    due = hw_due_line(hw, lang)
+    comment = hw.get("tutor_comment")
+    c_line = (L(lang, "\n\n💬 Комментарий преподавателя: ", "\n\n💬 Teacher's comment: ") + h(comment)) if comment else ""
+    how = L(lang, "Когда сделаете — сфотографируйте и пришлите сюда, в бот 👇",
+            "When it's done, take photos and send them here 👇")
+    if kind == "assigned":
+        return L(lang, "📝 <b>Новое домашнее задание</b>", "📝 <b>New homework</b>") + f"\n\n{desc}\n\n{due}\n\n{how}"
+    if kind == "remind":
+        return L(lang, "🔔 <b>Напоминание: домашнее задание ещё не сдано</b>",
+                 "🔔 <b>Reminder: homework not submitted yet</b>") + f"\n\n{desc}\n\n{due}\n\n{how}"
+    if kind == "accepted":
+        return L(lang, "✅ <b>Домашнее задание проверено и принято!</b> Молодец 🌿",
+                 "✅ <b>Homework checked and accepted!</b> Well done 🌿") + f"\n\n{desc}{c_line}"
+    if kind == "returned":
+        return L(lang, "↩️ <b>Домашнее задание нужно доработать</b>", "↩️ <b>Homework needs some fixes</b>") + \
+            f"\n\n{desc}{c_line}\n\n" + L(lang, "Исправьте и пришлите снова 👇", "Please fix it and send again 👇")
+    raise ValueError(kind)
+
+
+async def send_hw_notice(hw: dict, kind: str, student: dict | None = None) -> bool:
+    """Отправляет ученику сообщение о ДЗ. Возвращает True, если доставлено."""
+    student = student or hw.get("students") or db.get_student(hw["student_id"])
+    if not student or not student.get("telegram_id"):
+        return False
+    lang = student.get("telegram_lang") or "ru"
+    kb = hw_submit_kb(hw["id"], lang) if kind in ("assigned", "remind", "returned") else None
+    ok = await safe_send(student["telegram_id"], hw_notice_text(hw, kind, lang), parse_mode="HTML", reply_markup=kb)
+    if ok and kind == "remind":
+        db.mark_homework_reminded(hw)
+    return ok
+
+
+def hw_review_kb(hw_id: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="✅ Принять", callback_data=f"hw_ok_{hw_id}"),
+         InlineKeyboardButton(text="↩️ На доработку", callback_data=f"hw_ret_{hw_id}")],
+        [InlineKeyboardButton(text="💬 Принять с комментарием", callback_data=f"hw_okc_{hw_id}")],
+    ])
+
+
+async def send_hw_to_tutor(hw: dict, files: list | None = None, title: str = "📬 ДЗ сдано") -> None:
+    """Пересылает преподавателю присланные фото/файлы и карточку с кнопками проверки."""
+    if not TUTOR_ID:
+        return
+    student = hw.get("students") or db.get_student(hw["student_id"]) or {}
+    files = db.new_homework_files(hw) if files is None else files
+    photos = [f["file_id"] for f in files if f["kind"] == "photo" and f.get("file_id")]
+    docs = [f["file_id"] for f in files if f["kind"] == "document" and f.get("file_id")]
+    answers = [f["text"] for f in files if f["kind"] == "text" and f.get("text")]
+    try:
+        for i in range(0, len(photos), 10):
+            chunk = photos[i:i + 10]
+            if len(chunk) == 1:
+                await bot.send_photo(TUTOR_ID, chunk[0])
+            else:
+                await bot.send_media_group(TUTOR_ID, [InputMediaPhoto(media=fid) for fid in chunk])
+        for fid in docs:
+            await bot.send_document(TUTOR_ID, fid)
+    except Exception as e:
+        log.error("Не удалось переслать файлы ДЗ: %s", e)
+    late = ""
+    if hw.get("due_date") and to_date(hw["due_date"]) < today_seoul():
+        late = " (позже срока)"
+    text = (f"{title}: <b>{h(student.get('name', '?'))}</b>\n\n📝 {h(hw.get('description') or '')}\n"
+            f"{hw_due_line({**hw, 'status': 'submitted'}, 'ru')}{late}\n"
+            f"📎 Фото: {len(photos)}, файлов: {len(docs)}")
+    if answers:
+        text += "\n\n✍️ <b>Ответ текстом:</b>\n" + "\n".join(h(a) for a in answers)
+    await notify_tutor(text[:4000], reply_markup=hw_review_kb(hw["id"]) if hw.get("status") == "submitted" else None)
+
+
+def next_lesson_date(student_id: str) -> date | None:
+    today = today_seoul()
+    for s in db.get_upcoming_sessions_for_student(student_id):
+        d = to_date(s["date"])
+        if d > today:
+            return d
+    return None
+
+
+def parse_user_date(text: str) -> date | None:
+    """«25.12», «25.12.2026», «2026-12-25» → дата (не в прошлом)."""
+    text = (text or "").strip()
+    try:
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
+            return date.fromisoformat(text)
+        m = re.fullmatch(r"(\d{1,2})[./](\d{1,2})(?:[./](\d{2,4}))?", text)
+        if not m:
+            return None
+        day, month, year = int(m[1]), int(m[2]), m[3]
+        today = today_seoul()
+        if year:
+            y = int(year) + (2000 if len(year) == 2 else 0)
+            return date(y, month, day)
+        d = date(today.year, month, day)
+        return d if d >= today else date(today.year + 1, month, day)
+    except ValueError:
+        return None
+
+
+# ── ДЗ: преподаватель ──
+
+@dp.message(F.text == "📝 Домашние задания")
+@dp.message(Command("homework"))
+async def cmd_homework(msg: Message, state: FSMContext):
+    if not is_tutor(msg.from_user.id):
+        return await cmd_my_homework(msg, state)
+    await state.clear()
+    await show_hw_menu(msg)
+
+
+async def show_hw_menu(target: Message | CallbackQuery) -> None:
+    submitted = db.get_homework_by_status(("submitted",))
+    open_ = db.get_homework_by_status(db.HW_OPEN)
+    today = today_seoul()
+    overdue = sum(1 for x in open_ if x.get("due_date") and to_date(x["due_date"]) < today)
+    text = (f"📝 <b>Домашние задания</b>\n\n📬 На проверке: <b>{len(submitted)}</b>\n"
+            f"⏳ Не сдано: <b>{len(open_)}</b>" + (f" (просрочено: {overdue})" if overdue else "") +
+            f"\n\nБот сам напоминает ученикам в {HOMEWORK_REMIND_HOUR}:00 накануне срока и в день срока.")
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="➕ Задать ДЗ", callback_data="hw_new")],
+        [InlineKeyboardButton(text=f"📬 На проверке ({len(submitted)})", callback_data="hw_l_sub")],
+        [InlineKeyboardButton(text=f"⏳ Не сдано ({len(open_)})", callback_data="hw_l_open")],
+        [InlineKeyboardButton(text="🔔 Напомнить всем, кто не сдал", callback_data="hw_rall")],
+    ])
+    await show(target, text, parse_mode="HTML", reply_markup=kb)
+
+
+@dp.callback_query(F.data == "hw_menu")
+async def hw_menu_cb(cb: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await show_hw_menu(cb)
+    await cb.answer()
+
+
+@dp.callback_query(F.data == "hw_new")
+async def hw_new(cb: CallbackQuery, state: FSMContext):
+    if not is_tutor(cb.from_user.id):
+        return await cb.answer()
+    students = [s for s in db.get_all_students() if db.student_status(s) == "active"]
+    groups = db.get_groups()
+    rows = []
+    in_group = set()
+    for g in groups:
+        members = [s for s in students if s.get("group_id") == g["id"]]
+        if members:
+            in_group |= {m["id"] for m in members}
+            rows.append([InlineKeyboardButton(text=f"👥 {g['name']}", callback_data=f"hw_tg_{g['id']}")])
+    for s in students:
+        mark = " (в группе)" if s["id"] in in_group else ""
+        rows.append([InlineKeyboardButton(text=f"👤 {s['name']}{mark}", callback_data=f"hw_ts_{s['id']}")])
+    if not rows:
+        await show(cb, "Нет активных учеников.")
+        return await cb.answer()
+    rows.append([InlineKeyboardButton(text="❌ Отмена", callback_data="hw_menu")])
+    await state.set_state(HomeworkForm.target)
+    await show(cb, "📝 <b>Кому задать ДЗ?</b>\nДля пары/группы — задание получат все участники.",
+               parse_mode="HTML", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+    await cb.answer()
+
+
+@dp.callback_query(HomeworkForm.target, F.data.startswith("hw_tg_") | F.data.startswith("hw_ts_"))
+async def hw_target(cb: CallbackQuery, state: FSMContext):
+    key = cb.data[6:]
+    if cb.data.startswith("hw_tg_"):
+        group = db.get_group(key)
+        members = [s for s in db.get_all_students()
+                   if s.get("group_id") == key and db.student_status(s) == "active"]
+        label = f"👥 {group['name'] if group else 'группа'}"
+    else:
+        st = db.get_student(key)
+        members = [st] if st else []
+        label = f"👤 {st['name']}" if st else "?"
+    if not members:
+        await cb.answer("Ученик не найден", show_alert=True)
+        return
+    await state.update_data(hw_ids=[m["id"] for m in members], hw_label=label)
+    await state.set_state(HomeworkForm.text)
+    await show(cb, f"{h(label)}\n\n✍️ <b>Напишите задание</b> одним сообщением.\n"
+                   "Например: <i>Easy Korean 2B — стр. 58, 65–67</i>", parse_mode="HTML",
+               reply_markup=InlineKeyboardMarkup(inline_keyboard=[cancel_btn("ru", "hw_menu")]))
+    await cb.answer()
+
+
+@dp.message(HomeworkForm.text)
+async def hw_text(msg: Message, state: FSMContext):
+    text = (msg.text or msg.caption or "").strip()
+    if not text:
+        return await msg.answer("Пришлите текст задания.")
+    data = await state.get_data()
+    await state.update_data(hw_text=text)
+    await state.set_state(HomeworkForm.due)
+    today = today_seoul()
+    rows = []
+    nxt = next_lesson_date(data["hw_ids"][0])
+    if nxt:
+        rows.append([InlineKeyboardButton(text=f"📅 К следующему занятию ({date_label(nxt)})",
+                                          callback_data=f"hw_due_{nxt.isoformat()}")])
+    rows.append([InlineKeyboardButton(text="Через 3 дня", callback_data=f"hw_due_{(today + timedelta(days=3)).isoformat()}"),
+                 InlineKeyboardButton(text="Через неделю", callback_data=f"hw_due_{(today + timedelta(days=7)).isoformat()}")])
+    rows.append([InlineKeyboardButton(text="Без срока", callback_data="hw_due_none")])
+    rows.append(cancel_btn("ru", "hw_menu"))
+    await msg.answer("📆 <b>Срок сдачи?</b>\nМожно выбрать кнопкой или написать дату, например <i>25.12</i>.",
+                     parse_mode="HTML", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+
+
+@dp.message(HomeworkForm.due)
+async def hw_due_typed(msg: Message, state: FSMContext):
+    d = parse_user_date(msg.text or "")
+    if not d or d < today_seoul():
+        return await msg.answer("Не понял дату. Напишите, например, 25.12 — или выберите кнопку выше.")
+    await _hw_create(msg, state, d)
+
+
+@dp.callback_query(HomeworkForm.due, F.data.startswith("hw_due_"))
+async def hw_due_cb(cb: CallbackQuery, state: FSMContext):
+    raw = cb.data[7:]
+    await _hw_create(cb, state, None if raw == "none" else date.fromisoformat(raw))
+    await cb.answer()
+
+
+async def _hw_create(target: Message | CallbackQuery, state: FSMContext, due: date | None) -> None:
+    data = await state.get_data()
+    await state.clear()
+    rows = db.create_homework(data["hw_ids"], data["hw_text"], due)
+    students = {s["id"]: s for s in db.get_all_students()}
+    delivered, no_tg = 0, []
+    for hw in rows:
+        st = students.get(hw["student_id"])
+        if await send_hw_notice(hw, "assigned", st):
+            delivered += 1
+        else:
+            no_tg.append(st["name"] if st else "?")
+    text = (f"✅ <b>ДЗ задано</b> — {h(data['hw_label'])}\n\n📝 {h(data['hw_text'])}\n"
+            f"{hw_due_line(rows[0], 'ru')}\n\nУведомлено в Telegram: {delivered} из {len(rows)}")
+    if no_tg:
+        text += "\n⚠️ Без Telegram (не получат): " + h(", ".join(no_tg))
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ К домашним заданиям", callback_data="hw_menu")]])
+    await show(target, text, parse_mode="HTML", reply_markup=kb)
+
+
+@dp.callback_query(F.data == "hw_l_sub")
+async def hw_list_submitted(cb: CallbackQuery):
+    items = db.get_homework_by_status(("submitted",))
+    if not items:
+        await show(cb, "📬 Нет заданий на проверке.", reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="⬅️ Назад", callback_data="hw_menu")]]))
+        return await cb.answer()
+    rows = [[InlineKeyboardButton(text=f"👁 {x['students']['name']} — {hw_short(x)}", callback_data=f"hw_show_{x['id']}")]
+            for x in items[:40] if x.get("students")]
+    rows.append([InlineKeyboardButton(text="⬅️ Назад", callback_data="hw_menu")])
+    await show(cb, "📬 <b>На проверке</b> — нажмите, чтобы посмотреть фото и проверить:", parse_mode="HTML",
+               reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+    await cb.answer()
+
+
+@dp.callback_query(F.data.startswith("hw_show_"))
+async def hw_show(cb: CallbackQuery):
+    hw = db.get_homework(cb.data[8:])
+    if not hw:
+        return await cb.answer("Задание не найдено", show_alert=True)
+    await send_hw_to_tutor(hw, title="📬 ДЗ" if hw["status"] == "submitted" else db.HW_STATUSES[hw["status"]])
+    await cb.answer()
+
+
+@dp.callback_query(F.data == "hw_l_open")
+async def hw_list_open(cb: CallbackQuery):
+    items = [x for x in db.get_homework_by_status(db.HW_OPEN) if x.get("students")]
+    if not items:
+        await show(cb, "🎉 Все задания сданы.", reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="⬅️ Назад", callback_data="hw_menu")]]))
+        return await cb.answer()
+    lines = ["⏳ <b>Не сдано:</b>\n"]
+    rows = []
+    for x in items[:40]:
+        st = x["students"]
+        rem = f", напоминаний: {x['remind_count']}" if x.get("remind_count") else ""
+        ret = " ↩️ на доработке" if x["status"] == "returned" else ""
+        tg = "" if st.get("telegram_id") else " (нет Telegram)"
+        lines.append(f"• <b>{h(st['name'])}</b>{tg}{ret} — {h(hw_short(x, 60))}\n  {hw_due_line(x, 'ru')}{rem}")
+        if st.get("telegram_id"):
+            rows.append([InlineKeyboardButton(text=f"🔔 Напомнить: {st['name']} — {hw_short(x, 20)}",
+                                              callback_data=f"hw_rem_{x['id']}")])
+    rows.append([InlineKeyboardButton(text="⬅️ Назад", callback_data="hw_menu")])
+    await show(cb, "\n".join(lines)[:4000], parse_mode="HTML", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+    await cb.answer()
+
+
+@dp.callback_query(F.data.startswith("hw_rem_"))
+async def hw_remind_one(cb: CallbackQuery):
+    if not is_tutor(cb.from_user.id):
+        return await cb.answer()
+    hw = db.get_homework(cb.data[7:])
+    if not hw or hw["status"] not in db.HW_OPEN:
+        return await cb.answer("Задание уже сдано или удалено", show_alert=True)
+    ok = await send_hw_notice(hw, "remind")
+    await cb.answer("🔔 Напоминание отправлено" if ok else "Не удалось отправить (нет Telegram или бот заблокирован)",
+                    show_alert=not ok)
+
+
+@dp.callback_query(F.data == "hw_rall")
+async def hw_remind_all(cb: CallbackQuery):
+    if not is_tutor(cb.from_user.id):
+        return await cb.answer()
+    sent = 0
+    for x in db.get_homework_by_status(db.HW_OPEN):
+        if x.get("students") and db.student_status(x["students"]) == "active" and await send_hw_notice(x, "remind"):
+            sent += 1
+    await cb.answer(f"🔔 Отправлено напоминаний: {sent}", show_alert=True)
+
+
+async def _hw_apply_check(hw: dict, status: str, comment: str | None) -> bool:
+    db.check_homework(hw["id"], status, comment)
+    hw = {**hw, "status": status, "tutor_comment": comment}
+    return await send_hw_notice(hw, status)
+
+
+@dp.callback_query(F.data.startswith("hw_ok_"))
+async def hw_accept(cb: CallbackQuery):
+    if not is_tutor(cb.from_user.id):
+        return await cb.answer()
+    hw = db.get_homework(cb.data[6:])
+    if not hw:
+        return await cb.answer("Задание не найдено", show_alert=True)
+    if hw["status"] == "accepted":
+        return await cb.answer("Уже принято")
+    ok = await _hw_apply_check(hw, "accepted", None)
+    await _hw_mark_card(cb, "✅ Принято" + ("" if ok else " (ученик не уведомлён — нет Telegram)"))
+    await cb.answer("✅ Принято")
+
+
+@dp.callback_query(F.data.startswith("hw_okc_") | F.data.startswith("hw_ret_"))
+async def hw_ask_comment(cb: CallbackQuery, state: FSMContext):
+    if not is_tutor(cb.from_user.id):
+        return await cb.answer()
+    action = "accepted" if cb.data.startswith("hw_okc_") else "returned"
+    hw_id = cb.data[7:]
+    await state.set_state(HomeworkCheck.comment)
+    await state.update_data(hw_id=hw_id, hw_action=action, hw_card=cb.message.message_id)
+    prompt = ("💬 Напишите комментарий — он придёт ученику вместе с «Принято»."
+              if action == "accepted" else
+              "↩️ Что нужно исправить? Напишите комментарий — он придёт ученику.\n(Или «-» без комментария.)")
+    await cb.message.answer(prompt, reply_markup=InlineKeyboardMarkup(inline_keyboard=[cancel_btn("ru", "hw_chk_cancel")]))
+    await cb.answer()
+
+
+@dp.callback_query(F.data == "hw_chk_cancel")
+async def hw_check_cancel(cb: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await show(cb, "Отменено. Проверить можно позже: 📝 Домашние задания → 📬 На проверке.")
+    await cb.answer()
+
+
+@dp.message(HomeworkCheck.comment)
+async def hw_comment(msg: Message, state: FSMContext):
+    data = await state.get_data()
+    await state.clear()
+    hw = db.get_homework(data["hw_id"])
+    if not hw:
+        return await msg.answer("Задание не найдено (возможно, удалено).")
+    comment = (msg.text or "").strip()
+    comment = None if comment in ("", "-") else comment
+    ok = await _hw_apply_check(hw, data["hw_action"], comment)
+    word = "✅ Принято" if data["hw_action"] == "accepted" else "↩️ Возвращено на доработку"
+    await msg.answer(f"{word}: {h(hw['students']['name'])} — {h(hw_short(hw, 60))}" +
+                     ("" if ok else "\n⚠️ Ученик не уведомлён (нет Telegram)."), parse_mode="HTML")
+    try:
+        await bot.edit_message_reply_markup(chat_id=msg.chat.id, message_id=data["hw_card"], reply_markup=None)
+    except Exception:
+        pass
+
+
+async def _hw_mark_card(cb: CallbackQuery, line: str) -> None:
+    try:
+        await cb.message.edit_text(f"{cb.message.html_text}\n\n<b>{line}</b>", parse_mode="HTML")
+    except Exception:
+        try:
+            await cb.message.edit_reply_markup(reply_markup=None)
+        except Exception:
+            pass
+
+# ── ДЗ: ученик ──
+
+
+@dp.message(F.text.in_(HW_STUDENT_BTN))
+async def cmd_my_homework(msg: Message, state: FSMContext):
+    student = db.get_student_by_telegram(msg.from_user.id)
+    lang = user_lang(msg.from_user, student)
+    if not student:
+        _, kb = menu_for(msg.from_user)
+        return await msg.answer(L(lang, "Домашние задания появятся, когда вы станете учеником 🌿",
+                                  "Homework will appear once you become a student 🌿"), reply_markup=kb)
+    items = db.get_student_homework(student["id"], ("assigned", "returned", "submitted"))
+    if not items:
+        return await msg.answer(L(lang, "🎉 Сейчас домашних заданий нет.", "🎉 No homework right now."))
+    lines = [L(lang, "📝 <b>Ваши домашние задания</b>\n", "📝 <b>Your homework</b>\n")]
+    rows = []
+    for x in items:
+        status = {"assigned": L(lang, "нужно сдать", "to do"), "returned": L(lang, "↩️ нужно доработать", "↩️ needs fixes"),
+                  "submitted": L(lang, "⏳ на проверке", "⏳ being checked")}[x["status"]]
+        lines.append(f"• {h(x['description'])}\n  {hw_due_line(x, lang)} — <i>{status}</i>")
+        if x["status"] in db.HW_OPEN:
+            rows.append([InlineKeyboardButton(text=L(lang, "📤 Сдать: ", "📤 Submit: ") + hw_short(x),
+                                              callback_data=f"hw_sub_{x['id']}")])
+    await msg.answer("\n".join(lines)[:4000], parse_mode="HTML",
+                     reply_markup=InlineKeyboardMarkup(inline_keyboard=rows) if rows else None)
+
+
+def _hw_collect_kb(lang: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=L(lang, "✅ Сдать на проверку", "✅ Submit for review"), callback_data="hw_done")],
+        [InlineKeyboardButton(text=L(lang, "❌ Отмена", "❌ Cancel"), callback_data="hw_sub_cancel")],
+    ])
+
+
+def _own_open_hw(user_id: int, hw_id: str) -> tuple[dict | None, dict | None]:
+    student = db.get_student_by_telegram(user_id)
+    hw = db.get_homework(hw_id)
+    if not student or not hw or hw["student_id"] != student["id"] or hw["status"] not in db.HW_OPEN:
+        return student, None
+    return student, hw
+
+
+@dp.callback_query(F.data.startswith("hw_sub_") & (F.data != "hw_sub_cancel"))
+async def hw_submit_start(cb: CallbackQuery, state: FSMContext):
+    student, hw = _own_open_hw(cb.from_user.id, cb.data[7:])
+    lang = user_lang(cb.from_user, student)
+    if not hw:
+        return await cb.answer(L(lang, "Это задание уже сдано или снято.", "This homework is already submitted or removed."),
+                               show_alert=True)
+    await state.set_state(HomeworkSubmit.files)
+    await state.update_data(hw_id=hw["id"])
+    already = len(db.new_homework_files(hw))
+    extra = L(lang, f"\n\nУже прикреплено: {already}.", f"\n\nAlready attached: {already}.") if already else ""
+    await cb.message.answer(
+        L(lang, f"📸 <b>Сдаём ДЗ:</b> {h(hw['description'])}\n\nПришлите фото выполненного задания "
+                "(можно несколько сразу), файл или ответ текстом.\nКогда всё отправите — нажмите «✅ Сдать на проверку».",
+          f"📸 <b>Submitting:</b> {h(hw['description'])}\n\nSend photos of your work (several at once is fine), "
+          "a file or a text answer.\nWhen done, tap «✅ Submit for review».") + extra,
+        parse_mode="HTML", reply_markup=_hw_collect_kb(lang))
+    await cb.answer()
+
+
+def _file_of(msg: Message) -> tuple[str, str | None, str | None] | None:
+    if msg.photo:
+        return "photo", msg.photo[-1].file_id, msg.caption
+    if msg.document:
+        return "document", msg.document.file_id, msg.caption
+    if msg.text:
+        return "text", None, msg.text
+    return None
+
+
+async def _hw_attach(msg: Message, hw_id: str) -> int:
+    f = _file_of(msg)
+    if not f:
+        return 0
+    kind, file_id, text = f
+    db.add_homework_file(hw_id, kind, file_id, text if kind == "text" else None)
+    if kind != "text" and text:                      # подпись к фото тоже сохраняем как ответ
+        db.add_homework_file(hw_id, "text", None, text)
+    return 1
+
+
+@dp.message(HomeworkSubmit.files)
+async def hw_receive_file(msg: Message, state: FSMContext):
+    student = db.get_student_by_telegram(msg.from_user.id)
+    lang = user_lang(msg.from_user, student)
+    data = await state.get_data()
+    if not await _hw_attach(msg, data["hw_id"]):
+        return await msg.answer(L(lang, "Пришлите фото, файл или текст.", "Please send a photo, a file or text."))
+    if _album_first(msg):
+        await msg.answer(L(lang, "📎 Получено! Можно прислать ещё или нажать «✅ Сдать на проверку».",
+                           "📎 Got it! Send more or tap «✅ Submit for review»."), reply_markup=_hw_collect_kb(lang))
+
+
+@dp.message(StateFilter(None), F.photo | F.document)
+async def hw_photo_without_state(msg: Message, state: FSMContext):
+    """Ученик просто прислал фото — прикрепляем к открытому ДЗ (или спрашиваем, к какому)."""
+    if is_tutor(msg.from_user.id):
+        return
+    student = db.get_student_by_telegram(msg.from_user.id)
+    lang = user_lang(msg.from_user, student)
+    if not student:
+        _, kb = menu_for(msg.from_user)
+        return await msg.answer(L(lang, "Выберите действие в меню 👇", "Choose an action from the menu 👇"), reply_markup=kb)
+    items = db.get_student_homework(student["id"], db.HW_OPEN)
+    if not items:
+        if _album_first(msg):
+            await msg.answer(L(lang, "Сейчас нет домашних заданий, которые нужно сдать. "
+                                     "Если хотите что-то отправить преподавателю — «💬 Связаться с преподавателем».",
+                               "You have no homework to submit right now. To send something to your teacher, "
+                               "use «💬 Contact teacher»."))
+        return
+    if len(items) == 1:
+        hw = items[0]
+        await state.set_state(HomeworkSubmit.files)
+        await state.update_data(hw_id=hw["id"])
+        await _hw_attach(msg, hw["id"])
+        if _album_first(msg):
+            await msg.answer(L(lang, f"📎 Прикрепил к ДЗ: <b>{h(hw['description'])}</b>\n\n"
+                                     "Можно прислать ещё или нажать «✅ Сдать на проверку».",
+                               f"📎 Attached to homework: <b>{h(hw['description'])}</b>\n\n"
+                               "Send more or tap «✅ Submit for review»."),
+                             parse_mode="HTML", reply_markup=_hw_collect_kb(lang))
+        return
+    f = _file_of(msg)
+    data = await state.get_data()
+    await state.set_state(HomeworkSubmit.choose)
+    await state.update_data(hw_pending=(data.get("hw_pending") or []) + [list(f)])
+    if _album_first(msg):
+        rows = [[InlineKeyboardButton(text=f"📝 {hw_short(x, 40)}", callback_data=f"hw_pick_{x['id']}")] for x in items]
+        rows.append([InlineKeyboardButton(text=L(lang, "❌ Отмена", "❌ Cancel"), callback_data="hw_sub_cancel")])
+        await msg.answer(L(lang, "К какому домашнему заданию это фото?", "Which homework is this for?"),
+                         reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+
+
+@dp.message(HomeworkSubmit.choose, F.photo | F.document)
+async def hw_more_while_choosing(msg: Message, state: FSMContext):
+    data = await state.get_data()
+    await state.update_data(hw_pending=(data.get("hw_pending") or []) + [list(_file_of(msg))])
+
+
+@dp.callback_query(F.data.startswith("hw_pick_"))
+async def hw_pick(cb: CallbackQuery, state: FSMContext):
+    student, hw = _own_open_hw(cb.from_user.id, cb.data[8:])
+    lang = user_lang(cb.from_user, student)
+    if not hw:
+        return await cb.answer(L(lang, "Это задание уже сдано.", "Already submitted."), show_alert=True)
+    data = await state.get_data()
+    for kind, file_id, text in data.get("hw_pending") or []:
+        db.add_homework_file(hw["id"], kind, file_id, text if kind == "text" else None)
+        if kind != "text" and text:
+            db.add_homework_file(hw["id"], "text", None, text)
+    await state.set_state(HomeworkSubmit.files)
+    await state.set_data({"hw_id": hw["id"]})
+    await show(cb, L(lang, f"📎 Прикрепил к ДЗ: <b>{h(hw['description'])}</b>\n\nМожно прислать ещё или нажать «✅ Сдать на проверку».",
+                     f"📎 Attached to: <b>{h(hw['description'])}</b>\n\nSend more or tap «✅ Submit for review»."),
+               parse_mode="HTML", reply_markup=_hw_collect_kb(lang))
+    await cb.answer()
+
+
+@dp.callback_query(F.data == "hw_done")
+async def hw_done(cb: CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    student, hw = _own_open_hw(cb.from_user.id, data.get("hw_id") or "")
+    lang = user_lang(cb.from_user, student)
+    if not hw:
+        await state.clear()
+        return await cb.answer(L(lang, "Задание уже сдано или снято.", "Already submitted or removed."), show_alert=True)
+    files = db.new_homework_files(hw)
+    if not files:
+        return await cb.answer(L(lang, "Сначала пришлите фото или файл с заданием 📸", "Send a photo or file first 📸"),
+                               show_alert=True)
+    db.submit_homework(hw["id"])
+    await state.clear()
+    _, kb = menu_for(cb.from_user)
+    await show(cb, L(lang, "✅ <b>Домашнее задание отправлено на проверку</b> ⏳\n\nЯ напишу, когда преподаватель проверит.",
+                     "✅ <b>Homework sent for review</b> ⏳\n\nI'll let you know when your teacher checks it."),
+               parse_mode="HTML")
+    await send_hw_to_tutor({**hw, "status": "submitted", "students": student}, files)
+    await cb.answer()
+
+
+@dp.callback_query(F.data == "hw_sub_cancel")
+async def hw_sub_cancel(cb: CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    await state.clear()
+    student, hw = _own_open_hw(cb.from_user.id, data.get("hw_id") or "")
+    lang = user_lang(cb.from_user, student)
+    if hw:
+        for f in db.new_homework_files(hw):           # неотправленные файлы убираем
+            db.sb.delete("homework_files", {"id": db.eq(f["id"])})
+    await show(cb, L(lang, "Отменено. Сдать можно позже: «📝 Домашнее задание».",
+                     "Cancelled. You can submit later: «📝 Homework»."))
+    await cb.answer()
+
+# ── ДЗ: фоновые задачи ──
+
+
+async def process_homework_notices() -> int:
+    """Каждую минуту: выполняет просьбы веб-панели (уведомить ученика о новом ДЗ,
+    напомнить, сообщить результат проверки, переслать фото преподавателю)."""
+    done = 0
+    try:
+        for hw in db.get_homework_notices():
+            if hw.get("resend_to_tutor"):
+                db.update_homework(hw["id"], {"resend_to_tutor": False})
+                await send_hw_to_tutor(hw, db.homework_files(hw["id"]),
+                                       title="📎 " + db.HW_STATUSES.get(hw["status"], "ДЗ"))
+                done += 1
+            kind = hw.get("pending_notice")
+            if kind:
+                db.update_homework(hw["id"], {"pending_notice": None})   # сначала снимаем, чтобы не отправить дважды
+                if kind in ("assigned", "remind", "accepted", "returned"):
+                    if kind == "remind" and hw["status"] not in db.HW_OPEN:
+                        continue
+                    if await send_hw_notice(hw, kind):
+                        done += 1
+    except Exception:
+        log.exception("process_homework_notices failed")
+    return done
+
+
+async def send_homework_reminders() -> int:
+    """Ежедневно: напоминает о несданном ДЗ накануне срока и в день срока;
+    преподавателю — список заданий, срок которых прошёл вчера."""
+    sent = 0
+    try:
+        today = today_seoul()
+        items = db.get_homework_by_status(db.HW_OPEN)
+        for hw in items:
+            st = hw.get("students")
+            if not st or not hw.get("due_date") or db.student_status(st) != "active":
+                continue
+            diff = (to_date(hw["due_date"]) - today).days
+            last = hw.get("last_reminded_at")
+            if last and datetime.fromisoformat(str(last).replace("Z", "+00:00")).astimezone(SEOUL).date() == today:
+                continue
+            if diff in (0, 1) and await send_hw_notice(hw, "remind"):
+                sent += 1
+        overdue = [hw for hw in items if hw.get("students") and hw.get("due_date")
+                   and to_date(hw["due_date"]) == today - timedelta(days=1)]
+        if overdue:
+            await notify_tutor("⏳ <b>Не сдано в срок (вчера):</b>\n" + "\n".join(
+                f"• {h(x['students']['name'])} — {h(hw_short(x, 60))}" for x in overdue),
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                    InlineKeyboardButton(text="⏳ Открыть список", callback_data="hw_l_open")]]))
+    except Exception:
+        log.exception("send_homework_reminders failed")
+    return sent
+
 # ── Автоматические задачи ─────────────────────────────────────────────────────
 
 
@@ -2431,6 +3128,8 @@ async def main():
     scheduler.add_job(send_payment_reminders, "cron", day_of_week="mon", hour=10, minute=0)
     scheduler.add_job(extend_schedules, "cron", hour=3, minute=0)
     scheduler.add_job(send_zoom_links, "cron", minute="*/5")
+    scheduler.add_job(process_homework_notices, "interval", minutes=1)
+    scheduler.add_job(send_homework_reminders, "cron", hour=HOMEWORK_REMIND_HOUR, minute=0)
     scheduler.start()
     await extend_schedules()
     log.info("Бот запущен!")

@@ -272,6 +272,14 @@ const STATUSES = {active:{label:'Активен',icon:'🟢',color:'#2B8A3E',bg:
                   waiting:{label:'Ожидает',icon:'🟡',color:'#B7791F',bg:'#FFF9DB'},
                   paused:{label:'Приостановлен',icon:'⏸️',color:'#868E96',bg:'#F1F3F5'}};
 const stStatus = s => STATUSES[s?.status] ? s.status : 'active';
+const HW = {assigned:{label:'Задано',icon:'📝',color:'#1864AB',bg:'#E7F5FF'},
+            submitted:{label:'На проверке',icon:'📬',color:'#B7791F',bg:'#FFF9DB'},
+            accepted:{label:'Принято',icon:'✅',color:'#2B8A3E',bg:'#EBFBEE'},
+            returned:{label:'На доработке',icon:'↩️',color:'#C92A2A',bg:'#FFF5F5'}};
+const HW_OPEN = ['assigned','returned'];
+const ruDate = ds => { if(!ds) return ''; const [y,m,d]=String(ds).slice(0,10).split('-').map(Number); return `${WDAYS[dowOf(ds)]}, ${d} ${['янв','фев','мар','апр','мая','июн','июл','авг','сен','окт','ноя','дек'][m-1]}`; };
+const ruDateTime = ts => ts ? new Date(ts).toLocaleString('ru-RU',{timeZone:'Asia/Seoul',day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'}) : '';
+const addDays = (ds, n) => { const [y,m,d]=ds.split('-').map(Number); return dKey(new Date(y,m-1,d+n)); };
 const groupMates = (student, students) => student?.group_id ? students.filter(x=>x.group_id===student.group_id&&x.id!==student.id) : [];
 const todayKey = () => new Date().toLocaleDateString('en-CA',{timeZone:'Asia/Seoul'});
 // Отменённые и перенесённые занятия не показываются и не учитываются
@@ -321,6 +329,9 @@ function DataProvider({children}) {
   const [groups, setGroups] = useState([]);
   const [schedules, setSchedules] = useState([]);       // постоянное расписание учеников (student_schedule)
   const [zoomDefault, setZoomDefault] = useState('');
+  const [homework, setHomework] = useState([]);
+  const [hwFiles, setHwFiles] = useState([]);           // только метаданные: что прислал ученик
+  const [hwReady, setHwReady] = useState(true);
   const [groupsReady, setGroupsReady] = useState(true);  // false — в Supabase не выполнен новый schema.sql
   const [loading,  setLoading]  = useState(true);
   const [ready,    setReady]    = useState(false);
@@ -353,6 +364,11 @@ function DataProvider({children}) {
       ]);
       setGroupsReady(g!==null); setGroups(g||[]); setSchedules(sch||[]);
       setZoomDefault((zs&&zs[0]&&typeof zs[0].value==='string')?zs[0].value:'');
+      const [hw, hf] = await Promise.all([
+        sb.select('homework','*','','assigned_at.desc').catch(()=>null),
+        sb.select('homework_files','id,homework_id,kind,text,created_at','','created_at').catch(()=>[]),
+      ]);
+      setHwReady(hw!==null); setHomework(hw||[]); setHwFiles(hf||[]);
       setLoadError(null);
     } catch(e) { console.error(e); setLoadError(e.message||String(e)); }
     setLoading(false); setReady(true);
@@ -545,6 +561,26 @@ function DataProvider({children}) {
     await getSB().upsert('app_settings',{key:'bot_zoom_link',value:link||null,updated_at:new Date().toISOString()});
     setZoomDefault(link||'');
   });
+  // Домашние задания. Сообщения в Telegram отправляет бот: панель ставит pending_notice,
+  // бот раз в минуту его видит, отправляет ученику и очищает.
+  const assignHomework = (studentIds, description, dueDate) => withSync(async () => {
+    const batch = genId(), now = new Date().toISOString();
+    const rows = studentIds.map(sid=>({id:genId(), student_id:sid, batch_id:batch, description:description.trim(),
+      due_date:dueDate||null, status:'assigned', assigned_at:now, created_at:now, remind_count:0, pending_notice:'assigned', resend_to_tutor:false}));
+    await getSB().insert('homework', rows);
+    setHomework(p=>[...rows,...p]);
+  });
+  const updateHomework = (id, data) => withSync(async () => {
+    await getSB().update('homework', data, id);
+    setHomework(p=>p.map(x=>x.id===id?{...x,...data}:x));
+  });
+  const checkHomework = (id, status, comment) => updateHomework(id, {status, checked_at:new Date().toISOString(),
+    tutor_comment:(comment||'').trim()||null, pending_notice:status});
+  const deleteHomework = (id) => withSync(async () => {
+    await getSB().delete('homework','id',id);
+    setHomework(p=>p.filter(x=>x.id!==id)); setHwFiles(p=>p.filter(x=>x.homework_id!==id));
+  });
+
   // Общее занятие: записи учеников той же группы в эту дату и время
   const jointSessions = (sess) => {
     const st = students.find(x=>x.id===sess.student_id);
@@ -567,7 +603,7 @@ function DataProvider({children}) {
   });
 
   return (
-    <DataCtx.Provider value={{students,sessions,payments,studentPayments,groups,schedules,zoomDefault,groupsReady,createGroup,setStudentStatus,dissolveGroup,updateGroup,saveZoomDefault,jointSessions,loading,loadError,addStudent,updateStudent,deleteStudent,addSession,removeSession,toggleSession,setMonthPayment,updateSessionTime,addPayment,deletePayment,updateNotes,toggleReceipt,reload:loadAll}}>
+    <DataCtx.Provider value={{students,sessions,payments,studentPayments,groups,schedules,zoomDefault,groupsReady,homework,hwFiles,hwReady,assignHomework,updateHomework,checkHomework,deleteHomework,createGroup,setStudentStatus,dissolveGroup,updateGroup,saveZoomDefault,jointSessions,loading,loadError,addStudent,updateStudent,deleteStudent,addSession,removeSession,toggleSession,setMonthPayment,updateSessionTime,addPayment,deletePayment,updateNotes,toggleReceipt,reload:loadAll}}>
       {!ready ? <div className="loader" style={{minHeight:'100vh'}}><div className="spinner"/>Загрузка…</div> : <>
         {loadError && (
           <div style={{position:'fixed',top:0,left:0,right:0,zIndex:300,background:'#FFE3E3',color:'#C92A2A',padding:'10px 16px',fontSize:13,fontWeight:600,display:'flex',gap:12,alignItems:'center',justifyContent:'center'}}>
@@ -634,7 +670,9 @@ function StudentForm({student, onSave, onClose}) {
 
 // ── Карточка ученика ──────────────────────────────────────────────────────────
 function StudentCard({student, onEdit, onDelete}) {
-  const {students, sessions, payments, studentPayments, addPayment, deletePayment, updateNotes, toggleReceipt, setStudentStatus} = useData();
+  const {students, sessions, payments, studentPayments, addPayment, deletePayment, updateNotes, toggleReceipt, setStudentStatus, homework} = useData();
+  const myHw = (homework||[]).filter(x=>x.student_id===student.id);
+  const hwOpen = myHw.filter(x=>HW_OPEN.includes(x.status)).length, hwSub = myHw.filter(x=>x.status==='submitted').length;
   const st = STATUSES[stStatus(student)];
   const changeStatus = (v) => {
     if (v===stStatus(student)) return;
@@ -675,6 +713,7 @@ function StudentCard({student, onEdit, onDelete}) {
       </div>
       {student.start_date&&<div className="card-meta">📅 Начало: {new Date(student.start_date).toLocaleDateString('ru-RU')}</div>}
       {mates.length>0&&<div className="card-meta">👥 Занимается вместе с: {mates.map(m=>m.name).join(', ')}</div>}
+      {(hwOpen>0||hwSub>0)&&<div className="card-meta">📝 ДЗ: {hwOpen>0&&<>не сдано — {hwOpen}</>}{hwOpen>0&&hwSub>0&&' · '}{hwSub>0&&<b>на проверке — {hwSub}</b>}</div>}
       {student.zoom_link&&<div className="card-meta">💻 <a href={student.zoom_link} target="_blank" rel="noopener noreferrer">Личная ссылка Zoom</a></div>}
       {student.notes&&<div className="card-notes">{student.notes}</div>}
       {debtAmount>0?(
@@ -1755,6 +1794,113 @@ function GroupsPage() {
   );
 }
 
+
+// ── Домашние задания ──────────────────────────────────────────────────────────
+function HomeworkPage() {
+  const {students, sessions, groups, homework, hwFiles, hwReady, assignHomework, updateHomework, checkHomework, deleteHomework} = useData();
+  const today = todayKey();
+  const active = students.filter(s=>stStatus(s)==='active');
+  const targets = [
+    ...groups.map(g=>({key:'g:'+g.id, label:'👥 '+g.name, ids:active.filter(s=>s.group_id===g.id).map(s=>s.id)})).filter(t=>t.ids.length),
+    ...active.map(s=>({key:'s:'+s.id, label:'👤 '+s.name, ids:[s.id]})),
+  ];
+  const [target, setTarget] = useState('');
+  const [desc, setDesc] = useState('');
+  const [due, setDue] = useState('');
+  const [filter, setFilter] = useState('submitted');
+  const tg = targets.find(t=>t.key===target);
+  const nextLesson = tg ? (sessions.filter(x=>x.student_id===tg.ids[0]&&isActive(x)&&!x.held&&String(x.date)>today)
+                            .map(x=>String(x.date)).sort()[0]||'') : '';
+  const noTg = tg ? tg.ids.map(id=>students.find(s=>s.id===id)).filter(s=>s&&!s.telegram_id) : [];
+  const submit = () => {
+    if (!tg||!desc.trim()) return;
+    assignHomework(tg.ids, desc, due||null);
+    setDesc(''); setDue('');
+  };
+  const nameOf = id => (students.find(s=>s.id===id)||{}).name||'?';
+  const filesOf = (hw) => hwFiles.filter(f=>f.homework_id===hw.id);
+  const overdue = hw => HW_OPEN.includes(hw.status) && hw.due_date && String(hw.due_date) < today;
+  const FILTERS = [
+    ['submitted','📬 На проверке', x=>x.status==='submitted'],
+    ['open','⏳ Не сдано', x=>HW_OPEN.includes(x.status)],
+    ['overdue','⚠️ Просрочено', overdue],
+    ['accepted','✅ Принято', x=>x.status==='accepted'],
+    ['all','Все', ()=>true],
+  ];
+  const fn = (FILTERS.find(f=>f[0]===filter)||FILTERS[0])[2];
+  const list = homework.filter(fn).sort((a,b)=>String(a.due_date||'9999').localeCompare(String(b.due_date||'9999')));
+  const card = {background:'var(--surface)',border:'1.5px solid var(--border)',borderRadius:'var(--radius)',padding:18,boxShadow:'var(--shadow)',marginBottom:16};
+  const small = {padding:'4px 10px',fontSize:12};
+  const ask = (text) => { const v = prompt(text, ''); return v===null ? null : v; };
+  return (
+    <div className="page">
+      <div className="page-header"><div className="page-title"><span className="ti">📝</span><h1>Домашние задания</h1><span className="count-badge">{homework.length}</span></div></div>
+      {!hwReady&&<div className="cal-hint" style={{background:'#FFE3E3',color:'#C92A2A'}}>⚠️ В Supabase нет таблицы homework — выполните обновлённый schema.sql (SQL Editor → Run) и обновите страницу.</div>}
+
+      <div style={card}>
+        <h3 style={{marginBottom:6}}>➕ Задать ДЗ</h3>
+        <div className="card-meta">Бот пришлёт ученику задание в Telegram (в течение минуты), а накануне срока и в день срока напомнит, если не сдано.
+          Ученик сдаёт фото через бота — вам придёт уведомление с фото, а здесь задание появится в «На проверке».</div>
+        <div className="field"><label>Кому</label>
+          <select value={target} onChange={e=>{setTarget(e.target.value);setDue('');}}>
+            <option value="">— выберите ученика или группу —</option>
+            {targets.map(t=><option key={t.key} value={t.key}>{t.label}</option>)}
+          </select></div>
+        {noTg.length>0&&<div className="card-meta" style={{color:'#C92A2A'}}>⚠️ Без Telegram (бот не сможет отправить): {noTg.map(s=>s.name).join(', ')}</div>}
+        <div className="field" style={{marginTop:8}}><label>Задание</label>
+          <textarea rows={3} style={{fontFamily:"inherit",fontSize:15}} value={desc} placeholder="Например: Easy Korean 2B — стр. 58, 65–67" onChange={e=>setDesc(e.target.value)}/></div>
+        <div className="field" style={{marginTop:8}}><label>Срок сдачи</label>
+          <div style={{display:'flex',gap:6,flexWrap:'wrap',alignItems:'center'}}>
+            <input type="date" value={due} min={today} onChange={e=>setDue(e.target.value)}/>
+            {nextLesson&&<button className="btn btn-ghost" style={small} onClick={()=>setDue(nextLesson)}>К след. занятию ({ruDate(nextLesson)})</button>}
+            <button className="btn btn-ghost" style={small} onClick={()=>setDue(addDays(today,3))}>+3 дня</button>
+            <button className="btn btn-ghost" style={small} onClick={()=>setDue(addDays(today,7))}>+неделя</button>
+            <button className="btn btn-ghost" style={small} onClick={()=>setDue('')}>без срока</button>
+          </div></div>
+        <div className="form-actions" style={{justifyContent:'flex-start'}}>
+          <button className="btn btn-primary" disabled={!tg||!desc.trim()||!hwReady} onClick={submit}>Задать{tg&&tg.ids.length>1?` (${tg.ids.length} ученикам)`:''}</button>
+        </div>
+      </div>
+
+      <div style={{display:'flex',gap:8,flexWrap:'wrap',marginBottom:16}}>
+        {FILTERS.map(([k,l,f])=><button key={k} className={`btn ${filter===k?'btn-primary':'btn-ghost'}`} style={{padding:'5px 12px',fontSize:13}} onClick={()=>setFilter(k)}>{l} · {homework.filter(f).length}</button>)}
+      </div>
+      {list.length===0?<div className="empty-state"><div className="empty-icon">숙제</div><p>Здесь пока пусто</p></div>:
+      <div className="cards-grid">{list.map(hw=>{
+        const st = HW[hw.status]||HW.assigned, files = filesOf(hw);
+        const photos = files.filter(f=>f.kind==='photo').length, docs = files.filter(f=>f.kind==='document').length;
+        const answers = files.filter(f=>f.kind==='text'&&f.text);
+        return (
+          <div key={hw.id} className="student-card hw-card">
+            <div className="card-top">
+              <div className="card-avatar">{st.icon}</div>
+              <div className="card-info"><h3>{nameOf(hw.student_id)}</h3>
+                <span style={{display:'inline-block',fontSize:12,fontWeight:700,padding:'2px 8px',borderRadius:10,color:st.color,background:st.bg}}>{st.label}</span></div>
+              <div className="card-actions">
+                <button className="btn-icon danger" title="Удалить" onClick={()=>{if(confirm('Удалить задание?')) deleteHomework(hw.id);}}>✕</button>
+              </div>
+            </div>
+            <div style={{whiteSpace:'pre-wrap',margin:'6px 0',fontWeight:600}}>{hw.description}</div>
+            <div className="card-meta" style={overdue(hw)?{color:'#C92A2A',fontWeight:700}:{}}>📆 {hw.due_date?`Срок: ${ruDate(hw.due_date)}${overdue(hw)?' — просрочено':String(hw.due_date)===today?' — сегодня':''}`:'Без срока'} · задано {ruDateTime(hw.assigned_at)}</div>
+            {hw.submitted_at&&<div className="card-meta">📬 Сдано {ruDateTime(hw.submitted_at)} · 📷 {photos}{docs?` · 📄 ${docs}`:''}</div>}
+            {answers.map(a=><div key={a.id} className="card-meta">✍️ {a.text}</div>)}
+            {hw.remind_count>0&&<div className="card-meta">🔔 Напоминаний: {hw.remind_count}, последнее {ruDateTime(hw.last_reminded_at)}</div>}
+            {hw.tutor_comment&&<div className="card-meta">💬 {hw.tutor_comment}</div>}
+            {(hw.pending_notice||hw.resend_to_tutor)&&<div className="card-meta" style={{color:'#1864AB'}}>⏳ Бот отправит в течение минуты…</div>}
+            <div style={{display:'flex',gap:6,flexWrap:'wrap',marginTop:8}}>
+              {HW_OPEN.includes(hw.status)&&<button className="btn btn-ghost" style={small} disabled={hw.pending_notice==='remind'} onClick={()=>updateHomework(hw.id,{pending_notice:'remind'})}>🔔 Напомнить</button>}
+              {hw.status==='submitted'&&<>
+                <button className="btn btn-primary" style={small} onClick={()=>{const c=ask('Комментарий ученику (можно оставить пустым):'); if(c!==null) checkHomework(hw.id,'accepted',c);}}>✅ Принять</button>
+                <button className="btn btn-ghost" style={small} onClick={()=>{const c=ask('Что нужно исправить? (придёт ученику)'); if(c!==null) checkHomework(hw.id,'returned',c);}}>↩️ На доработку</button>
+              </>}
+              {files.length>0&&<button className="btn btn-ghost" style={small} disabled={hw.resend_to_tutor} title="Фото хранятся в Telegram — бот пришлёт их вам" onClick={()=>updateHomework(hw.id,{resend_to_tutor:true})}>📨 Фото мне в Telegram</button>}
+            </div>
+          </div>);
+      })}</div>}
+    </div>
+  );
+}
+
 const TABS = [
   {id:'students',  label:'Ученики',    icon:'👥'},
   {id:'calendar',  label:'Календарь',  icon:'📅'},
@@ -1762,11 +1908,13 @@ const TABS = [
   {id:'reports',   label:'Отчёты',     icon:'📊'},
   {id:'schedule',  label:'Расписание', icon:'🗓'},
   {id:'groups',    label:'Группы и Zoom', icon:'💻'},
+  {id:'homework',  label:'Домашние задания', icon:'📝'},
 ];
 
 function Shell() {
   const [tab, setTab] = useState('students');
-  const {students, sessions, payments, studentPayments} = useData();
+  const {students, sessions, payments, studentPayments, homework} = useData();
+  const hwToCheck = (homework||[]).filter(x=>x.status==='submitted').length;
   const debtorCount = students.filter(s=>calcDebt(s,sessions,payments,studentPayments||[]).debtAmount>0).length;
   return (
     <div className="app-shell">
@@ -1780,11 +1928,12 @@ function Shell() {
             <li key={id}><button className={`nav-item ${tab===id?'active':''}`} onClick={()=>setTab(id)}>
               <span>{icon}</span><span>{label}</span>
               {id==='debts'&&debtorCount>0&&<span className="nav-badge">{debtorCount}</span>}
+              {id==='homework'&&hwToCheck>0&&<span className="nav-badge">{hwToCheck}</span>}
             </button></li>
           ))}
         </ul>
         <div className="sidebar-footer">
-          <span>v3.1 · Supabase</span>
+          <span>v3.2 · Supabase</span>
           <button onClick={()=>{if(confirm('Отключить Supabase и сбросить конфигурацию?')){clearConfig();}}} title="Сменить базу данных">⚙️</button>
         </div>
       </nav>
@@ -1795,6 +1944,7 @@ function Shell() {
         {tab==='reports'  &&<ReportsPage/>}
         {tab==='schedule' &&<SchedulePage/>}
         {tab==='groups'   &&<GroupsPage/>}
+        {tab==='homework' &&<HomeworkPage/>}
       </main>
     </div>
   );

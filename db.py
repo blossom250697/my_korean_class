@@ -443,3 +443,88 @@ def set_student_status(student_id: str, status: str, horizon_days: int = 35) -> 
     created, conflicts = fill_schedule_sessions(student_id, day_times, today, today + timedelta(days=horizon_days),
                                                 logic.lesson_duration_min(get_tutor_store()), ignore_ids=mates)
     return 0, created, conflicts
+
+
+# ── Домашние задания ──────────────────────────────────────────────────────────
+HW_STATUSES = {"assigned": "📝 Задано", "submitted": "📬 На проверке",
+               "accepted": "✅ Принято", "returned": "↩️ На доработке"}
+HW_OPEN = ("assigned", "returned")          # ещё нужно сдать
+
+
+def _now_iso() -> str:
+    return datetime.utcnow().isoformat()
+
+
+def create_homework(student_ids: list, description: str, due_date: date | None,
+                    notice: str | None = None) -> list:
+    """Одно задание сразу одному или нескольким ученикам (группе). notice='assigned' —
+    уведомление отправит фоновая задача бота (так задаёт ДЗ веб-панель)."""
+    batch = str(uuid.uuid4())
+    rows = []
+    for sid in student_ids:
+        row = sb.post("homework", {
+            "id": str(uuid.uuid4()), "student_id": sid, "batch_id": batch,
+            "description": description.strip(), "status": "assigned",
+            "due_date": due_date.isoformat() if due_date else None, "pending_notice": notice,
+        })
+        rows.append(row)
+    return rows
+
+
+def get_homework(hw_id: str) -> dict | None:
+    r = _safe_get("homework", {"id": eq(hw_id), "select": "*,students(*)"})
+    return r[0] if r else None
+
+
+def get_student_homework(student_id: str, statuses: tuple | None = None, limit: int = 20) -> list:
+    params = {"student_id": eq(student_id), "select": "*", "order": "assigned_at.desc", "limit": str(limit)}
+    if statuses:
+        params["status"] = f"in.({','.join(statuses)})"
+    return _safe_get("homework", params)
+
+
+def get_homework_by_status(statuses: tuple) -> list:
+    return _safe_get("homework", {"status": f"in.({','.join(statuses)})", "select": "*,students(*)",
+                                  "order": "due_date.asc.nullslast,assigned_at"})
+
+
+def add_homework_file(hw_id: str, kind: str, file_id: str | None = None, text: str | None = None) -> None:
+    sb.post("homework_files", {"id": str(uuid.uuid4()), "homework_id": hw_id, "kind": kind,
+                               "file_id": file_id, "text": text}, prefer="return=minimal")
+
+
+def homework_files(hw_id: str, since: str | None = None) -> list:
+    params = {"homework_id": eq(hw_id), "select": "*", "order": "created_at"}
+    if since:
+        params["created_at"] = f"gt.{since}"
+    return _safe_get("homework_files", params)
+
+
+def new_homework_files(hw: dict) -> list:
+    """Файлы текущей попытки: после возврата на доработку старые фото не пересылаются заново."""
+    return homework_files(hw["id"], hw.get("checked_at") if hw.get("status") in ("returned", "submitted") else None)
+
+
+def update_homework(hw_id: str, data: dict) -> None:
+    sb.patch("homework", data, {"id": eq(hw_id)})
+
+
+def submit_homework(hw_id: str) -> None:
+    update_homework(hw_id, {"status": "submitted", "submitted_at": _now_iso()})
+
+
+def check_homework(hw_id: str, status: str, comment: str | None = None) -> None:
+    if status not in ("accepted", "returned"):
+        raise ValueError(status)
+    update_homework(hw_id, {"status": status, "checked_at": _now_iso(), "tutor_comment": comment or None})
+
+
+def mark_homework_reminded(hw: dict) -> None:
+    update_homework(hw["id"], {"remind_count": int(hw.get("remind_count") or 0) + 1,
+                               "last_reminded_at": _now_iso()})
+
+
+def get_homework_notices() -> list:
+    """Задания, по которым веб-панель попросила бота что-то отправить."""
+    return _safe_get("homework", {"or": "(pending_notice.not.is.null,resend_to_tutor.is.true)",
+                                  "select": "*,students(*)", "order": "created_at"})

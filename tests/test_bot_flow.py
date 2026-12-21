@@ -72,6 +72,21 @@ def sent():
     return main.bot.session.sent
 
 
+def send_photo(uid, file_id, album=None, caption=None):
+    from aiogram.types import PhotoSize
+    n = len(sent())
+    upd = Update(update_id=next(ids), message=Message(
+        message_id=next(ids), date=datetime.now(), chat=Chat(id=uid, type="private"), from_user=user(uid),
+        photo=[PhotoSize(file_id=file_id, file_unique_id=file_id, width=800, height=600)],
+        media_group_id=album, caption=caption))
+    run(main.dp.feed_update(main.bot, upd))
+    return sent()[n:]
+
+
+def alerts(methods):
+    return " | ".join(m.text or "" for m in methods if isinstance(m, AnswerCallbackQuery))
+
+
 def send_text(uid, text):
     n = len(sent())
     upd = Update(update_id=next(ids), message=Message(message_id=next(ids), date=datetime.now(),
@@ -120,7 +135,7 @@ def to(methods, chat_id):
 
 @pytest.fixture(scope="module", autouse=True)
 def clean_db():
-    for table in ["reminders_log", "payments", "monthly_payments", "student_schedule", "sessions",
+    for table in ["homework_files", "homework", "reminders_log", "payments", "monthly_payments", "student_schedule", "sessions",
                   "applications", "app_settings", "students", "student_groups"]:
         db.sb.delete(table, {"id" if table != "app_settings" else "key": "not.is.null"})
     asyncio.set_event_loop(asyncio.new_event_loop())
@@ -433,3 +448,131 @@ def test_student_status():
     assert len(db.get_upcoming_sessions_for_student(st["id"])) == n0
     with pytest.raises(Exception):
         db.update_student(st["id"], {"status": "unknown"})     # CHECK в базе
+
+
+def test_homework():
+    from aiogram.methods import SendMediaGroup, SendPhoto
+    today = db.today_seoul()
+    nelly, alex = db.get_student_by_telegram(NELLY), db.get_student_by_telegram(ALEX)
+    for st in (nelly, alex):
+        db.update_student(st["id"], {"status": "active"})
+    gid = nelly["group_id"] or db.create_group("Нелли + Александр", [nelly["id"], alex["id"]])["id"]
+
+    # ── Преподаватель задаёт ДЗ паре ──
+    out = send_text(TUTOR, "📝 Домашние задания")
+    assert "hw_new" in buttons(last(out))
+    out = click(TUTOR, "hw_new")
+    assert f"hw_tg_{gid}" in buttons(last(out))
+    click(TUTOR, f"hw_tg_{gid}")
+    out = send_text(TUTOR, "Easy Korean 2B — стр. 58, 65–67")
+    due = [b for b in buttons(last(out)) if b.startswith("hw_due_")]
+    assert due[0] != "hw_due_none"                      # первая кнопка — «к следующему занятию»
+    out = send_text(TUTOR, "31.13")
+    assert "Не понял дату" in texts(out)
+    d3 = (today + timedelta(days=3)).isoformat()
+    out = click(TUTOR, f"hw_due_{d3}")
+    assert "ДЗ задано" in texts(to(out, TUTOR)) and "Уведомлено в Telegram: 2 из 2" in texts(out)
+    for uid in (NELLY, ALEX):
+        msg = last(to(out, uid))
+        assert "Новое домашнее задание" in msg.text and "стр. 58, 65–67" in msg.text
+        assert any(b.startswith("hw_sub_") for b in buttons(msg))
+    hw_n = db.get_student_homework(nelly["id"])[0]
+    hw_a = db.get_student_homework(alex["id"])[0]
+    assert hw_n["batch_id"] == hw_a["batch_id"] and hw_n["due_date"] == d3
+
+    # ── Нелли просто присылает альбом из 3 фото — прикрепляется к единственному ДЗ, ответ один ──
+    out = send_photo(NELLY, "ph1", album="alb1") + send_photo(NELLY, "ph2", album="alb1") + \
+        send_photo(NELLY, "ph3", album="alb1", caption="упр. 4 не поняла")
+    assert texts(to(out, NELLY)).count("Прикрепил к ДЗ") == 1
+    out = click(NELLY, "hw_done")
+    assert "отправлено на проверку" in texts(to(out, NELLY))
+    media = [m for m in out if isinstance(m, SendMediaGroup)]
+    assert media and len(media[0].media) == 3 and media[0].chat_id == TUTOR
+    card = last(to(out, TUTOR))
+    assert "ДЗ сдано" in card.text and "Тен Нелли" in card.text and "упр. 4 не поняла" in card.text
+    assert f"hw_ok_{hw_n['id']}" in buttons(card)
+    assert db.get_homework(hw_n["id"])["status"] == "submitted"
+
+    # ── Александр: «Сдать» без фото нельзя; сдаёт текстом через меню ──
+    out = send_text(ALEX, "📝 Домашнее задание")
+    assert f"hw_sub_{hw_a['id']}" in buttons(last(out))
+    click(ALEX, f"hw_sub_{hw_a['id']}")
+    out = click(ALEX, "hw_done")
+    assert "Сначала пришлите" in alerts(out)
+    send_text(ALEX, "제 숙제 답입니다")
+    out = click(ALEX, "hw_done")
+    assert "제 숙제 답입니다" in texts(to(out, TUTOR))
+    out = send_text(ALEX, "📝 Домашнее задание")
+    assert "на проверке" in texts(out)
+
+    # ── Возврат на доработку с комментарием ──
+    out = click(TUTOR, f"hw_ret_{hw_n['id']}", message=as_message(card))
+    out = send_text(TUTOR, "Исправьте упр. 4 на стр. 66")
+    assert "Возвращено на доработку" in texts(to(out, TUTOR))
+    msg = last(to(out, NELLY))
+    assert "нужно доработать" in msg.text and "Исправьте упр. 4" in msg.text
+    assert f"hw_sub_{hw_n['id']}" in buttons(msg)
+    assert db.get_homework(hw_n["id"])["status"] == "returned"
+
+    # ── Повторная сдача: преподавателю приходит только новое фото ──
+    click(NELLY, f"hw_sub_{hw_n['id']}")
+    send_photo(NELLY, "ph4")
+    out = click(NELLY, "hw_done")
+    photos = [m for m in out if isinstance(m, SendPhoto)]
+    assert len(photos) == 1 and photos[0].photo == "ph4"
+    assert not [m for m in out if isinstance(m, SendMediaGroup)]
+    out = click(TUTOR, f"hw_ok_{hw_n['id']}", message=as_message(last(to(out, TUTOR))))
+    assert "принято" in texts(to(out, NELLY))
+    assert db.get_homework(hw_n["id"])["status"] == "accepted"
+
+    # ── Принять с комментарием ──
+    click(TUTOR, f"hw_okc_{hw_a['id']}")
+    out = send_text(TUTOR, "Отлично, 잘했어요!")
+    assert "принято" in texts(to(out, ALEX)) and "잘했어요" in texts(to(out, ALEX))
+
+    # ── Автонапоминания: в день срока — один раз в день ──
+    hw_t = db.create_homework([nelly["id"]], "Выучить слова урока 12", today)[0]
+    out_n = len(sent())
+    assert run(main.send_homework_reminders()) == 1
+    msg = last(to(sent()[out_n:], NELLY))
+    assert "Напоминание" in msg.text and "Выучить слова урока 12" in msg.text and "(сегодня)" in msg.text
+    assert run(main.send_homework_reminders()) == 0
+    assert db.get_homework(hw_t["id"])["remind_count"] == 1
+
+    # ── Ручное напоминание из бота ──
+    out = click(TUTOR, "hw_l_open")
+    assert f"hw_rem_{hw_t['id']}" in buttons(last(out))
+    out = click(TUTOR, f"hw_rem_{hw_t['id']}")
+    assert "отправлено" in alerts(out) and "Напоминание" in texts(to(out, NELLY))
+
+    # ── Просрочено вчера → сводка преподавателю ──
+    db.create_homework([alex["id"]], "Прописи", today - timedelta(days=1))
+    n = len(sent())
+    run(main.send_homework_reminders())
+    assert "Не сдано в срок" in texts(to(sent()[n:], TUTOR))
+
+    # ── Запросы веб-панели обрабатывает бот ──
+    hw_w = db.create_homework([alex["id"]], "Из веб-панели: стр. 70", None, notice="assigned")[0]
+    db.update_homework(hw_n["id"], {"resend_to_tutor": True})
+    n = len(sent())
+    assert run(main.process_homework_notices()) == 2
+    new = sent()[n:]
+    assert "Из веб-панели: стр. 70" in texts(to(new, ALEX))
+    assert len([m for m in new if isinstance(m, SendMediaGroup)]) == 1        # 4 фото Нелли
+    assert db.get_homework(hw_w["id"])["pending_notice"] is None
+    assert run(main.process_homework_notices()) == 0
+
+    # ── Отмена сдачи удаляет неотправленные фото ──
+    click(ALEX, f"hw_sub_{hw_w['id']}")
+    send_photo(ALEX, "phx")
+    click(ALEX, "hw_sub_cancel")
+    assert db.new_homework_files(db.get_homework(hw_w["id"])) == []
+
+    # ── Несколько открытых ДЗ: бот спрашивает, к какому ──
+    out = send_photo(ALEX, "phy")
+    picks = [b for b in buttons(last(to(out, ALEX))) if b.startswith("hw_pick_")]
+    assert len(picks) == 2
+    click(ALEX, f"hw_pick_{hw_w['id']}")
+    out = click(ALEX, "hw_done")
+    assert "отправлено на проверку" in texts(to(out, ALEX))
+    assert [f["file_id"] for f in db.homework_files(hw_w["id"])] == ["phy"]
