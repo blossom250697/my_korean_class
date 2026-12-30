@@ -544,8 +544,9 @@ function DataProvider({children}) {
   const updateSessionTime = (id, time) => withSync(async () => {
     const sb=getSB(), cur=sessions.find(s=>s.id===id);
     const ids=[id, ...(cur?jointSessions(cur).map(x=>x.id):[])];
-    for (const x of ids) await sb.update('sessions',{time},x);
-    setSessions(p=>p.map(s=>ids.includes(s.id)?{...s,time}:s));
+    // время изменили — бот отправит ссылку на Zoom заново, к новому времени
+    for (const x of ids) await sb.update('sessions',{time,zoom_sent_at:null},x);
+    setSessions(p=>p.map(s=>ids.includes(s.id)?{...s,time,zoom_sent_at:null}:s));
   });
   // Будущее занятие не удаляем, а отменяем: иначе бот снова создаст его
   // по постоянному расписанию ученика. Прошедшие (ошибочные) — удаляем.
@@ -2023,7 +2024,7 @@ function Shell() {
           ))}
         </ul>
         <div className="sidebar-footer">
-          <span>v3.3</span>
+          <span>v3.4</span>
           <button onClick={()=>{if(confirm('Отключить Supabase и сбросить конфигурацию?')){clearConfig();}}} title="Сменить базу данных">⚙️</button>
         </div>
       </nav>
@@ -2035,7 +2036,7 @@ function Shell() {
         {tab==='schedule' &&<SchedulePage/>}
         {tab==='groups'   &&<GroupsPage/>}
         {tab==='homework' &&<HomeworkPage/>}
-        <div className="mobile-footer"><span>v3.3 · Supabase</span>
+        <div className="mobile-footer"><span>v3.4 · Supabase</span>
           <button onClick={()=>{if(confirm('Отключить Supabase и сбросить конфигурацию?')){clearConfig();}}}>⚙️ База данных</button></div>
       </main>
     </div>

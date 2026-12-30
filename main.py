@@ -2035,6 +2035,7 @@ async def cmd_zoom(msg: Message, state: FSMContext):
     rows = [[InlineKeyboardButton(text="🌐 Задать общую ссылку", callback_data="zm_t_d")]]
     rows += [[InlineKeyboardButton(text=f"👥 {g['name']}"[:60], callback_data=f"zm_t_g_{g['id']}")] for g in groups]
     rows.append([InlineKeyboardButton(text="👤 Личная ссылка ученика…", callback_data="zm_pick")])
+    rows.append([InlineKeyboardButton(text="📨 Отправить ссылку сейчас (сегодняшние занятия)", callback_data="zm_now")])
     await msg.answer("\n".join(lines), parse_mode="HTML", disable_web_page_preview=True,
                      reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
 
@@ -2099,18 +2100,27 @@ async def zoom_save(msg: Message, state: FSMContext):
     await msg.answer("✅ Ссылка сохранена." if link else "✅ Ссылка удалена.", reply_markup=tutor_kb())
 
 
-_zoom_warned: set = set()
+_zoom_warned: set = set()      # (session_id, причина) — о чём уже предупредили преподавателя
 
 
-async def send_zoom_links(now: datetime | None = None) -> int:
+async def _zoom_warn_once(key: tuple, text: str) -> None:
+    if key in _zoom_warned:
+        return
+    _zoom_warned.add(key)
+    await notify_tutor(text)
+
+
+async def send_zoom_links(now: datetime | None = None, force: bool = False) -> dict:
     """Каждые 5 минут: ученикам, у кого занятие начнётся в ближайшие ZOOM_LEAD_MINUTES минут,
-    отправляется ссылка на Zoom (один раз на занятие)."""
-    sent = 0
+    отправляется ссылка на Zoom (один раз на занятие). force=True — кнопка «Отправить сейчас»:
+    ссылка уходит на все сегодняшние ещё не начавшиеся (или начавшиеся < 60 мин назад) занятия.
+    Преподаватель получает отчёт: кому ушло и кому не удалось и почему."""
+    res = {"sent": [], "failed": [], "no_tg": [], "no_link": []}
     try:
         now = now or datetime.now(SEOUL)
         sessions = db.get_sessions_for_zoom()
         if not sessions:
-            return 0
+            return res
         default = db.get_setting(db.ZOOM_DEFAULT_KEY)
         groups_by_id = {g["id"]: g for g in db.get_groups()}
         for s in sessions:
@@ -2120,29 +2130,75 @@ async def send_zoom_links(now: datetime | None = None) -> int:
                 continue
             start = datetime.combine(to_date(s["date"]), datetime.strptime(tm, "%H:%M").time(), tzinfo=SEOUL)
             minutes = (start - now).total_seconds() / 60
-            if not (-15 <= minutes <= ZOOM_LEAD_MINUTES):
+            if force:
+                if minutes < -60:
+                    continue
+            elif not (-15 <= minutes <= ZOOM_LEAD_MINUTES):
                 continue
+            name = h(student["name"])
             link = db.zoom_link_for(student, groups_by_id, default)
             if not link:
-                if s["id"] not in _zoom_warned:
-                    _zoom_warned.add(s["id"])
-                    await notify_tutor(f"⚠️ Не задана ссылка на Zoom для {h(student['name'])} (занятие в {tm}). "
-                                       "Задайте её: 💻 Zoom")
+                res["no_link"].append(f"{name} ({tm})")
+                if not force:
+                    await _zoom_warn_once((s["id"], "link"),
+                        f"⚠️ <b>Ссылка на Zoom не отправлена</b> — {name} (занятие в {tm}): "
+                        "ссылка не задана. Задайте её: 💻 Zoom")
                 continue
-            if student.get("telegram_id"):
-                lang = student.get("telegram_lang") or "ru"
-                ok = await safe_send(student["telegram_id"], L(lang,
-                    f"💻 Занятие начнётся в {tm}.\n\nСсылка на Zoom:\n{link}\n\nДо встречи! 🌿",
-                    f"💻 Your lesson starts at {tm}.\n\nZoom link:\n{link}\n\nSee you! 🌿"))
-                if not ok:
-                    continue            # попробуем ещё раз через 5 минут
-                sent += 1
+            if not student.get("telegram_id"):
+                res["no_tg"].append(f"{name} ({tm})")
+                if not force:
+                    await _zoom_warn_once((s["id"], "tg"),
+                        f"⚠️ <b>Ссылка на Zoom не отправлена</b> — {name} (занятие в {tm}): "
+                        "ученик не подключён к боту (нет Telegram). Отправьте ссылку сами:\n"
+                        f"{h(link)}")
+                continue
+            lang = student.get("telegram_lang") or "ru"
+            ok = await safe_send(student["telegram_id"], L(lang,
+                f"💻 Занятие начнётся в {tm}.\n\nСсылка на Zoom:\n{link}\n\nДо встречи! 🌿",
+                f"💻 Your lesson starts at {tm}.\n\nZoom link:\n{link}\n\nSee you! 🌿"))
+            if not ok:
+                res["failed"].append(f"{name} ({tm})")
+                if not force:      # повторим через 5 минут, а преподавателя предупредим сразу
+                    await _zoom_warn_once((s["id"], "send"),
+                        f"⚠️ <b>Ссылка на Zoom не дошла</b> — {name} (занятие в {tm}): Telegram не принял "
+                        "сообщение (ученик заблокировал бота или удалил чат). Бот попробует ещё раз, "
+                        f"но лучше отправьте ссылку сами:\n{h(link)}")
+                continue
             db.mark_zoom_sent(s["id"])
-    except Exception:
+            res["sent"].append(f"{name} ({tm})")
+    except Exception as e:
         log.exception("send_zoom_links failed")
-    if sent:
-        log.info("Zoom: отправлено ссылок: %s", sent)
-    return sent
+        res["error"] = str(e)
+        await _zoom_warn_once(("job", now.strftime("%Y-%m-%d %H") if now else ""),
+                              f"⚠️ Ошибка при отправке ссылок на Zoom: {h(str(e))[:300]}")
+    if res["sent"]:
+        log.info("Zoom: отправлено ссылок: %s", len(res["sent"]))
+        if not force:
+            await notify_tutor("💻 Ссылка на Zoom отправлена: " + ", ".join(res["sent"]))
+    return res
+
+
+@dp.callback_query(F.data == "zm_now")
+async def zoom_send_now(cb: CallbackQuery):
+    if not is_tutor(cb.from_user.id):
+        return await cb.answer()
+    await cb.answer("Отправляю…")
+    r = await send_zoom_links(force=True)
+    parts = []
+    if r["sent"]:
+        parts.append("✅ Отправлено: " + ", ".join(r["sent"]))
+    if r["failed"]:
+        parts.append("❌ Telegram не принял (бот заблокирован?): " + ", ".join(r["failed"]))
+    if r["no_tg"]:
+        parts.append("📵 Не подключены к боту: " + ", ".join(r["no_tg"]))
+    if r["no_link"]:
+        parts.append("🔗 Не задана ссылка: " + ", ".join(r["no_link"]))
+    if r.get("error"):
+        parts.append("⚠️ Ошибка: " + h(r["error"])[:300])
+    if not parts:
+        parts.append("Сегодня нет занятий, по которым ссылка ещё не отправлена.\n"
+                     "(Уже отправленные отмечены 💻 в расписании веб-панели.)")
+    await cb.message.answer("💻 <b>Отправка ссылки на Zoom</b>\n\n" + "\n".join(parts), parse_mode="HTML")
 
 
 @dp.message(F.text == "📣 Рассылка")
