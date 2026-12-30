@@ -1786,12 +1786,15 @@ function SchedulePage(){
 // ── Группы (ученики, которые занимаются вместе) и ссылки на Zoom ──────────────
 function ZoomInput({value, onSave, placeholder}) {
   const [v, setV] = useState(value||'');
+  const [saved, setSaved] = useState(false);
   useEffect(()=>setV(value||''), [value]);
   const bad = v.trim() && !/^https?:\/\/\S+$/.test(v.trim());
+  const save = async () => { await onSave(v.trim()||null); setSaved(true); setTimeout(()=>setSaved(false), 4000); };
   return (
-    <div style={{display:'flex',gap:8,alignItems:'center'}}>
-      <input className="search-input" style={{flex:1,minWidth:0}} value={v} placeholder={placeholder||'https://zoom.us/j/…'} onChange={e=>setV(e.target.value)}/>
-      <button className="btn btn-primary" disabled={bad||(v.trim()===(value||''))} onClick={()=>onSave(v.trim()||null)}>Сохранить</button>
+    <div style={{display:'flex',gap:8,alignItems:'center',flexWrap:'wrap'}}>
+      <input className="search-input" style={{flex:1,minWidth:0}} value={v} placeholder={placeholder||'https://zoom.us/j/…'} onChange={e=>{setV(e.target.value);setSaved(false);}}/>
+      <button className="btn btn-primary" disabled={bad||(v.trim()===(value||''))} onClick={save}>Сохранить</button>
+      {saved&&v.trim()===(value||'')&&<span style={{fontSize:12,color:'var(--green,#2B8A3E)',fontWeight:600}}>✓ Сохранено — бот пришлёт ссылку за 30 мин до урока</span>}
       {bad&&<span style={{fontSize:12,color:'var(--red,#C92A2A)'}}>не ссылка</span>}
     </div>
   );
@@ -2024,7 +2027,7 @@ function Shell() {
           ))}
         </ul>
         <div className="sidebar-footer">
-          <span>v3.4</span>
+          <span>v3.5</span>
           <button onClick={()=>{if(confirm('Отключить Supabase и сбросить конфигурацию?')){clearConfig();}}} title="Сменить базу данных">⚙️</button>
         </div>
       </nav>
@@ -2036,7 +2039,7 @@ function Shell() {
         {tab==='schedule' &&<SchedulePage/>}
         {tab==='groups'   &&<GroupsPage/>}
         {tab==='homework' &&<HomeworkPage/>}
-        <div className="mobile-footer"><span>v3.4 · Supabase</span>
+        <div className="mobile-footer"><span>v3.5 · Supabase</span>
           <button onClick={()=>{if(confirm('Отключить Supabase и сбросить конфигурацию?')){clearConfig();}}}>⚙️ База данных</button></div>
       </main>
     </div>
